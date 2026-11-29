@@ -4,6 +4,7 @@ import ClipKittyRust
 import ClipKittyStore
 import PhotosUI
 import SwiftUI
+import UIKit
 
 struct BottomControlBar: ViewModifier {
     @Binding var isSearchActive: Bool
@@ -118,7 +119,7 @@ struct BottomControlBar: ViewModifier {
                 // Left: search circle morphs into search field
                 if isSearchActive {
                     searchField
-                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .glassEffect(.regular, in: .capsule)
                         .glassEffectID("search", in: barNamespace)
                 } else {
                     searchButton
@@ -621,23 +622,15 @@ struct BottomControlBar: ViewModifier {
     }
 }
 
-/// Focus belongs to the mounted field, so opening search cannot focus a
-/// control that is still being inserted by the bar's transition.
 private struct FloatingSearchField: View {
     @Binding var text: String
     let focusRequestID: Int
-    @FocusState private var isFocused: Bool
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
-            TextField(String(localized: "Search"), text: $text)
-                .focused($isFocused)
-                .accessibilityIdentifier("bottomBar.searchField")
-                .textFieldStyle(.plain)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
+            FloatingSearchInput(text: $text, focusRequestID: focusRequestID)
             if !text.isEmpty {
                 Button {
                     text = ""
@@ -651,10 +644,91 @@ private struct FloatingSearchField: View {
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity)
         .frame(height: 52)
-        .task(id: focusRequestID) {
-            await Task.yield()
-            guard !Task.isCancelled else { return }
-            isFocused = true
+    }
+}
+
+/// The field can request first responder as soon as UIKit attaches it to the
+/// window, including when SwiftUI mounts it during a glass transition.
+private struct FloatingSearchInput: UIViewRepresentable {
+    @Binding var text: String
+    let focusRequestID: Int
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text)
+    }
+
+    func makeUIView(context: Context) -> SearchTextField {
+        let field = SearchTextField()
+        field.placeholder = String(localized: "Search")
+        field.font = .preferredFont(forTextStyle: .body)
+        field.adjustsFontForContentSizeCategory = true
+        field.autocorrectionType = .no
+        field.spellCheckingType = .no
+        field.returnKeyType = .search
+        field.accessibilityIdentifier = "bottomBar.searchField"
+        field.delegate = context.coordinator
+        field.addTarget(context.coordinator, action: #selector(Coordinator.editingChanged), for: .editingChanged)
+        return field
+    }
+
+    func updateUIView(_ field: SearchTextField, context: Context) {
+        context.coordinator.text = $text
+        if field.text != text {
+            field.text = text
+        }
+        field.requestFocus(focusRequestID)
+    }
+
+    final class SearchTextField: UITextField {
+        private enum FocusRequest {
+            case awaiting(Int)
+            case applied(Int)
+        }
+
+        private var focusRequest: FocusRequest?
+
+        func requestFocus(_ id: Int) {
+            switch focusRequest {
+            case .awaiting(id), .applied(id):
+                return
+            case .awaiting, .applied, nil:
+                focusRequest = .awaiting(id)
+            }
+            focusAfterAttachment()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            focusAfterAttachment()
+        }
+
+        private func focusAfterAttachment() {
+            guard window != nil, case let .awaiting(id) = focusRequest else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window != nil,
+                      case .awaiting(id) = self.focusRequest
+                else { return }
+                if self.becomeFirstResponder() {
+                    self.focusRequest = .applied(id)
+                }
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var text: Binding<String>
+
+        init(text: Binding<String>) {
+            self.text = text
+        }
+
+        @objc func editingChanged(_ field: UITextField) {
+            text.wrappedValue = field.text ?? ""
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            textField.resignFirstResponder()
+            return true
         }
     }
 }
