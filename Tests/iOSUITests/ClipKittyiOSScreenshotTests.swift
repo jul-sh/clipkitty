@@ -206,112 +206,10 @@ final class ClipKittyiOSScreenshotTests: XCTestCase {
 
     // MARK: - Share sheet screenshot
 
-    private func captureShareSheetScreenshot() {
-        switch deviceKind {
-        case .iPhoneDuo:
-            captureShareSheetFromSelection()
-        case .iPhone, .iPad:
-            captureShareSheetFromContextMenu()
-        }
-    }
-
-    private static let shareMenuTitles: [String: String] = [
-        "en": "Share",
-        "de": "Teilen",
-        "es": "Compartir",
-        "fr": "Partager",
-        "ja": "共有",
-        "ko": "공유",
-        "pt-BR": "Compartilhar",
-        "ru": "Поделиться",
-        "zh-Hans": "共享",
-        "zh-Hant": "分享",
-    ]
-
-    /// Long-presses the first clip card and opens the system share sheet via
-    /// the context menu's Share action.
-    private func captureShareSheetFromContextMenu() {
-        // Back to the unfiltered feed so the sheet presents over the hero
-        // content — the images filter from the previous capture is still
-        // active at this point.
-        let filterPill = app.buttons["bottomBar.filterPill"]
-        XCTAssertTrue(filterPill.waitForExistence(timeout: 5),
-                      "bottomBar.filterPill not found for locale \(locale!)")
-        filterPill.tap()
-        sleep(1)
-        let allFilter = app.buttons["bottomBar.filterOption.all"]
-        XCTAssertTrue(allFilter.waitForExistence(timeout: 5),
-                      "bottomBar.filterOption.all not found for locale \(locale!)")
-        allFilter.tap()
-        sleep(1)
-        waitForFeedSettled(context: "share screenshot prep")
-
-        guard let shareTitle = Self.shareMenuTitles[locale] else {
-            XCTFail("no share menu title mapped for locale \(locale!)")
-            return
-        }
-
-        let maxAttempts = 2
-        var foundCard = false
-        var shareItem: XCUIElement?
-
-        for attempt in 1 ... maxAttempts {
-            // Resolve the card again on every attempt because dismissing a
-            // context-menu lift can invalidate the previous element snapshot.
-            let firstCard = app.scrollViews.firstMatch.buttons.firstMatch
-            if firstCard.waitForExistence(timeout: 5) {
-                foundCard = true
-                XCTAssertTrue(
-                    firstCard.isHittable,
-                    "first card has a visible accessibility frame but no hit target (locale \(locale!))"
-                )
-                firstCard.press(forDuration: 1.2)
-
-                // Let the system finish presenting the context menu before
-                // asking XCTest for a fresh accessibility hierarchy.
-                sleep(1)
-
-                // On newer iOS simulators, context-menu actions can be exposed
-                // as a menu item rather than a button. The localized action
-                // label is the stable contract across those accessibility roles.
-                let candidate = app.descendants(matching: .any).matching(
-                    NSPredicate(format: "label == %@", shareTitle)
-                ).firstMatch
-                if candidate.waitForExistence(timeout: 5) {
-                    shareItem = candidate
-                    break
-                }
-            }
-
-            if attempt < maxAttempts {
-                // Dismiss either a half-presented menu or a drag lift before
-                // retrying. The top-left status-bar area is outside the card
-                // and menu, and tapping it is harmless while the feed is at top.
-                app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.02)).tap()
-                Thread.sleep(forTimeInterval: 0.5)
-            }
-        }
-
-        guard foundCard else {
-            XCTFail("no card found for share screenshot (locale \(locale!))")
-            return
-        }
-        guard let shareItem else {
-            XCTFail("context menu Share item ('\(shareTitle)') not found for locale \(locale!)")
-            return
-        }
-        shareItem.tap()
-
-        // Give the activity sheet time to lay out its app row and previews.
-        sleep(4)
-
-        saveScreenshot(captureScreen(), index: 4, name: "share")
-    }
-
     /// Uses the feed's selection toolbar to open the real system share sheet.
     /// The toolbar has stable identifiers across locales and avoids the
     /// simulator's context-menu lift and accessibility animation timeouts.
-    private func captureShareSheetFromSelection() {
+    private func captureShareSheetScreenshot() {
         let filterPill = app.buttons["bottomBar.filterPill"]
         XCTAssertTrue(filterPill.waitForExistence(timeout: 5),
                       "bottomBar.filterPill not found for locale \(locale!)")
@@ -368,6 +266,9 @@ final class ClipKittyiOSScreenshotTests: XCTestCase {
         let placeholder = field.value as? String
         let maxAttempts = 5
         for attempt in 1 ... maxAttempts {
+            // The field can exist before its input session gains focus.
+            field.tap()
+
             // Clear residue from a prior partial attempt (including
             // keystrokes that arrived after the last read-back) so a
             // retype can't double up the query. The caret sits after the
