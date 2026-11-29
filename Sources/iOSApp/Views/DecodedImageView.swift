@@ -164,39 +164,38 @@ enum DisplayImageDecoder {
             )
         else { return nil }
 
-        let thumbnailOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: targetSize,
-            kCGImageSourceShouldAllowFloat: false,
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
-            source,
-            0,
-            thumbnailOptions as CFDictionary
-        ),
-            cgImage.width > 0,
-            cgImage.height > 0,
-            UInt64(cgImage.width) <= policy.maximumDecodedPixelDimension,
-            UInt64(cgImage.height) <= policy.maximumDecodedPixelDimension,
-            let actualPixelCount = pixelCount(
-                width: UInt64(cgImage.width),
-                height: UInt64(cgImage.height)
-            ),
-            actualPixelCount <= policy.maximumDecodedPixelCount,
-            let decodedByteCost = decodedByteCost(
-                bytesPerRow: cgImage.bytesPerRow,
-                height: cgImage.height
-            ),
-            decodedByteCost <= policy.maximumDecodedByteCount
-        else { return nil }
+        var maxPixelSize = targetSize
+        while true {
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceShouldAllowFloat: false,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary),
+                  let pixelCount = pixelCount(width: UInt64(cgImage.width), height: UInt64(cgImage.height)),
+                  let byteCost = decodedByteCost(bytesPerRow: cgImage.bytesPerRow, height: cgImage.height)
+            else { return nil }
 
-        return DisplayImageDecodeResult(
-            image: UIImage(cgImage: cgImage),
-            decodedByteCost: decodedByteCost,
-            kind: .staticDownsampled
-        )
+            let scale = min(
+                Double(policy.maximumDecodedPixelDimension) / Double(max(cgImage.width, cgImage.height)),
+                (Double(policy.maximumDecodedPixelCount) / Double(pixelCount)).squareRoot(),
+                (Double(policy.maximumDecodedByteCount) / Double(byteCost)).squareRoot()
+            )
+            if scale >= 1 {
+                return DisplayImageDecodeResult(
+                    image: UIImage(cgImage: cgImage),
+                    decodedByteCost: byteCost,
+                    kind: .staticDownsampled
+                )
+            }
+
+            // ImageIO pads raster rows. A thumbnail can meet the pixel limit
+            // and still exceed the byte budget, especially for portrait images.
+            guard maxPixelSize > 1 else { return nil }
+            maxPixelSize = max(1, Int(Double(maxPixelSize) * scale * 0.95))
+        }
     }
 
     private nonisolated static func decodeAnimated(
@@ -582,14 +581,26 @@ struct PendingImagePlaceholderCount: PreferenceKey {
     }
 }
 
+enum ImagePlaceholderPhase {
+    case loading
+    case unavailable
+}
+
 struct DecodedImageView<Placeholder: View>: View {
+    private enum DecodeState {
+        case pending
+        case loaded(itemId: String, image: UIImage)
+        case unavailable(cacheKey: String)
+    }
+
     let namespace: String
     let itemId: String
     let data: Data
+    let fallbackData: Data?
     let contentMode: ContentMode
-    let placeholder: () -> Placeholder
+    let placeholder: (ImagePlaceholderPhase) -> Placeholder
 
-    @State private var decodedImage: UIImage?
+    @State private var decodeState = DecodeState.pending
 
     private var cacheKey: String {
         DecodedImageCache.key(namespace: namespace, itemId: itemId, data: data)
@@ -599,25 +610,33 @@ struct DecodedImageView<Placeholder: View>: View {
         namespace: String,
         itemId: String,
         data: Data,
+        fallbackData: Data? = nil,
         contentMode: ContentMode = .fit,
-        @ViewBuilder placeholder: @escaping () -> Placeholder
+        @ViewBuilder placeholder: @escaping (ImagePlaceholderPhase) -> Placeholder
     ) {
         self.namespace = namespace
         self.itemId = itemId
         self.data = data
+        self.fallbackData = fallbackData
         self.contentMode = contentMode
         self.placeholder = placeholder
     }
 
     var body: some View {
         Group {
-            if let image = decodedImage ?? DecodedImageCache.image(forKey: cacheKey) {
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(image.size, contentMode: contentMode)
+            if let image = DecodedImageCache.image(forKey: cacheKey) {
+                display(image)
             } else {
-                placeholder()
-                    .preference(key: PendingImagePlaceholderCount.self, value: 1)
+                switch decodeState {
+                case let .loaded(loadedId, image) where loadedId == itemId:
+                    // Keep the thumbnail visible while the larger preview decodes.
+                    display(image)
+                case let .unavailable(failedKey) where failedKey == cacheKey:
+                    placeholder(.unavailable)
+                case .pending, .loaded, .unavailable:
+                    placeholder(.loading)
+                        .preference(key: PendingImagePlaceholderCount.self, value: 1)
+                }
             }
         }
         .task(id: cacheKey) {
@@ -625,43 +644,39 @@ struct DecodedImageView<Placeholder: View>: View {
         }
     }
 
+    private func display(_ image: UIImage) -> some View {
+        Image(uiImage: image)
+            .resizable()
+            .aspectRatio(image.size, contentMode: contentMode)
+    }
+
     @MainActor
     private func decodeImage(cacheKey: String, data: Data) async {
         if let cachedImage = DecodedImageCache.image(forKey: cacheKey) {
-            decodedImage = cachedImage
+            decodeState = .loaded(itemId: itemId, image: cachedImage)
             return
         }
 
         ImageLoadActivity.shared.begin()
         defer { ImageLoadActivity.shared.end() }
 
-        // Deliberately keep the previous image (typically the small
-        // thumbnail) on screen while the replacement decodes: blanking here
-        // regresses the card to the gray placeholder for the whole decode,
-        // and on a loaded CI runner the marketing capture shipped exactly
-        // that — four placeholder cards in the Images-filter screenshot
-        // (run 28795788433). A stale thumbnail is always a better frame
-        // than an empty box, and the decode result overwrites it on arrival.
         let result = await DisplayImageDecodeCoordinator.decode(data)
-        guard let result else { return }
-        DecodedImageCache.setImage(
-            result.image,
-            forKey: cacheKey,
-            cost: result.decodedByteCost
-        )
-
-        // A cancelled task here almost always means the data was re-keyed
-        // mid-decode: CardImagePreview's thumbnail -> full-resolution upgrade
-        // lands, cancelling the thumbnail decode. This result is still the
-        // best frame available until the replacement decode finishes, so
-        // publish it unless a newer image already got there first. Discarding
-        // it is how iPhone captures shipped placeholder cards: the cancelled
-        // 64px thumbnail decode left nothing on screen for the full-res
-        // decode's entire queue-plus-decode latency.
-        if Task.isCancelled {
-            if decodedImage == nil { decodedImage = result.image }
-        } else {
-            decodedImage = result.image
+        guard !Task.isCancelled else { return }
+        if let result {
+            DecodedImageCache.setImage(result.image, forKey: cacheKey, cost: result.decodedByteCost)
+            decodeState = .loaded(itemId: itemId, image: result.image)
+            return
         }
+
+        if case let .loaded(loadedId, _) = decodeState, loadedId == itemId { return }
+        if let fallbackData {
+            let fallback = await DisplayImageDecodeCoordinator.decode(fallbackData)
+            guard !Task.isCancelled else { return }
+            if let fallback {
+                decodeState = .loaded(itemId: itemId, image: fallback.image)
+                return
+            }
+        }
+        decodeState = .unavailable(cacheKey: cacheKey)
     }
 }

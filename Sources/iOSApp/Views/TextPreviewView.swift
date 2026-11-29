@@ -8,6 +8,11 @@ import UIKit
 /// Renders Rust-provided highlights via `NSTextLayoutManager.setRenderingAttributes`
 /// without mutating text storage. Supports inline editing with text change callbacks.
 struct TextPreviewView: UIViewRepresentable {
+    enum Find {
+        case disabled
+        case enabled(request: UUID?)
+    }
+
     let itemId: String
     let text: String
     var highlights: [Utf16HighlightRange] = []
@@ -16,6 +21,7 @@ struct TextPreviewView: UIViewRepresentable {
     var autocorrectionEnabled: Bool = true
     var fontPreference: AppFontPreference = .system
     var previewStyle: PreviewFontPreference = .coding
+    var find = Find.disabled
 
     var onTextChange: ((String) -> Void)?
     var onEditingStateChange: ((Bool) -> Void)?
@@ -49,6 +55,9 @@ struct TextPreviewView: UIViewRepresentable {
         textView.isEditable = isEditable
         textView.adjustsFontForContentSizeCategory = true
         textView.isSelectable = true
+        if case .enabled = find {
+            textView.isFindInteractionEnabled = true
+        }
         textView.backgroundColor = .clear
         textView.textContainerInset = UIEdgeInsets(top: 16, left: 12, bottom: 16, right: 12)
         textView.font = previewFont
@@ -70,6 +79,12 @@ struct TextPreviewView: UIViewRepresentable {
 
     func updateUIView(_ textView: UITextView, context: Context) {
         updateTextView(textView, coordinator: context.coordinator)
+        if case let .enabled(request?) = find,
+           context.coordinator.lastFindRequest != request
+        {
+            context.coordinator.lastFindRequest = request
+            textView.findInteraction?.presentFindNavigator(showingReplace: false)
+        }
     }
 
     func updateTextView(_ textView: UITextView, coordinator: Coordinator) {
@@ -247,6 +262,7 @@ struct TextPreviewView: UIViewRepresentable {
         var currentMatchRanges: [MatchRange] = []
         var currentItemId: String = ""
         var lastFontName: String = ""
+        var lastFindRequest: UUID?
         var isEditing = false
         var onTextChange: ((String) -> Void)?
         var onEditingStateChange: ((Bool) -> Void)?

@@ -1,6 +1,6 @@
 import XCTest
 
-/// Focused integration coverage for the explicit history-selection surface.
+/// History interactions using an isolated copy of the sample database.
 final class ClipKittyiOSSelectionUITests: XCTestCase {
     private var app: XCUIApplication!
     private var databaseDirectory: URL!
@@ -17,6 +17,8 @@ final class ClipKittyiOSSelectionUITests: XCTestCase {
             "-AppleLocale", "en_US",
             "-iOSAutoAddFromClipboard", "NO",
             "-iOSSyncEnabled", "NO",
+            "-iOSPermissionHintDismissed", "<true/>",
+            "-iOSLastSelectedCategory", "all",
         ]
         app.launch()
 
@@ -70,6 +72,33 @@ final class ClipKittyiOSSelectionUITests: XCTestCase {
 
         XCTAssertTrue(app.navigationBars["ClipKitty"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["selection.doneButton"].exists)
+    }
+
+    func testClearHistoryUpdatesStorageWithoutReopeningSettings() {
+        app.buttons["home.overflowMenuButton"].tap()
+        app.buttons["home.settingsMenuItem"].tap()
+        let storageLink = app.buttons["settings.storageLink"]
+        for _ in 0 ..< 4 where !storageLink.isHittable {
+            app.swipeUp()
+        }
+        storageLink.tap()
+
+        let storageBar = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label == %@ AND value ENDSWITH %@", "Storage Limit", "used")
+        ).firstMatch
+        XCTAssertTrue(storageBar.waitForExistence(timeout: 5))
+        let previousValue = storageBar.value as? String
+        XCTAssertNotNil(previousValue)
+        app.buttons["Clear History"].tap()
+        app.buttons["Tap Again to Confirm"].tap()
+        let updated = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in
+                guard let value = storageBar.value as? String else { return false }
+                return value != previousValue
+            },
+            object: nil
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 10), .completed)
     }
 
     private func makeTestDatabaseDirectory() throws -> URL {

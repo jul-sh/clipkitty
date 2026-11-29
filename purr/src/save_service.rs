@@ -245,6 +245,7 @@ pub(crate) fn delete_item(
     // Fetch the string item_id before deleting from DB (needed for index deletion).
     let string_item_id = get_stored_item(db, item_id)?.map(|item| item.item_id);
     db.delete_item(item_id)?;
+    let _ = db.reclaim_unused_space();
     if let Some(sid) = string_item_id {
         // The row is already gone, so an index failure cannot be undone by
         // returning an error — it would only hide the successful delete. Report
@@ -286,6 +287,9 @@ pub(crate) fn prune_to_size(
     // Preserves the previous return semantics: the number of rows the prune
     // pass removed (the old `prune_to_size` returned its own planned count).
     let bytes_freed = db.delete_items_by_ids(&row_ids)? as u64;
+    if bytes_freed > 0 {
+        let _ = db.reclaim_unused_space();
+    }
     Ok(PruneOutcome {
         deleted_ids,
         bytes_freed,

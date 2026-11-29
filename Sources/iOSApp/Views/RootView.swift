@@ -27,15 +27,15 @@ struct RootView: View {
             // above the drop chrome.
             .addClipDropTarget()
             .overlay(alignment: .bottom) {
-                if let item = activeSnackbar {
-                    SnackbarOverlay(item: item, onAction: performSnackbarAction)
-                        .padding(.bottom, 80 + dockedKeyboardInset)
+                let item = activeSnackbar
+                ZStack {
+                    if let item {
+                        SnackbarOverlay(item: item, onAction: performSnackbarAction)
+                            .padding(.bottom, 80 + dockedKeyboardInset)
+                    }
                 }
+                .animation(.bouncy, value: item)
             }
-            // Drive the slot's transition off the active value so info-state
-            // changes (sourced from `@Observable` coordinators that don't wrap
-            // mutations in `withAnimation`) still animate.
-            .animation(.bouncy, value: activeSnackbar)
             .avoidsOnlyDockedKeyboard()
             // A failed delete, bookmark or edit has already been reconciled
             // against the store by the view model; without this the rows just

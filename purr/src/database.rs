@@ -724,12 +724,40 @@ impl Database {
         Ok(())
     }
 
-    /// Get the database size in bytes
+    /// Bytes in use, excluding SQLite pages available for reuse.
     pub fn database_size(&self) -> DatabaseResult<i64> {
         let conn = self.get_conn()?;
-        let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-        Ok(page_count * page_size)
+        Ok(conn.query_row(
+            "SELECT (page_count - freelist_count) * page_size
+             FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Return a substantial amount of unused disk space to the filesystem.
+    /// Small deletions can reuse their pages without rewriting the database.
+    pub(crate) fn reclaim_unused_space(&self) -> DatabaseResult<()> {
+        const MINIMUM_FREE_BYTES: i64 = 4 * 1024 * 1024;
+        let conn = self.get_conn()?;
+        let should_compact: bool = conn.query_row(
+            "SELECT freelist_count * page_size >= ?1 AND freelist_count * 4 >= page_count
+             FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()",
+            [MINIMUM_FREE_BYTES],
+            |row| row.get(0),
+        )?;
+        if should_compact {
+            // The mutation already committed. Skip maintenance if an extension
+            // or a concurrent reader would make us wait for the write or checkpoint.
+            let timeout_ms: u32 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+            let compact = conn.execute_batch("VACUUM;");
+            let checkpoint = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            conn.busy_timeout(std::time::Duration::from_millis(u64::from(timeout_ms)))?;
+            compact?;
+            checkpoint?;
+        }
+        Ok(())
     }
 
     /// Get total number of items in the database
@@ -2748,6 +2776,31 @@ mod tests {
 
         // Empty input is a no-op, not an error.
         assert_eq!(db.delete_items_by_ids(&[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_deleted_image_pages_stop_counting_and_can_be_reclaimed() {
+        let temp = NamedTempFile::new().unwrap();
+        let db = Database::open(temp.path()).unwrap();
+        let keep = seed_base_item(&db, "text", "keep me", None);
+        let baseline = db.database_size().unwrap();
+        let image_bytes = 5 * 1024 * 1024;
+        let image =
+            StoredItem::new_image_with_thumbnail(vec![1; image_bytes], None, None, None, false);
+        let id = db.insert_item(&image).unwrap();
+        assert!(db.database_size().unwrap() >= baseline + image_bytes as i64);
+        db.get_conn()
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        let allocated = temp.as_file().metadata().unwrap().len();
+
+        db.delete_item(id).unwrap();
+        assert!(db.database_size().unwrap() < baseline + 64 * 1024);
+        assert_eq!(temp.as_file().metadata().unwrap().len(), allocated);
+        db.reclaim_unused_space().unwrap();
+        assert!(temp.as_file().metadata().unwrap().len() < allocated);
+        assert_eq!(db.fetch_all_item_ids().unwrap(), vec![keep]);
     }
 
     #[test]

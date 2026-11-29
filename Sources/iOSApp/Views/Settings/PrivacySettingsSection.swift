@@ -6,7 +6,7 @@ struct PrivacySettingsSection: View {
     var body: some View {
         @Bindable var settings = settings
 
-        Section(String(localized: "Privacy")) {
+        Section {
             PrivacyToggleRow(
                 title: String(localized: "Generate Link Previews"),
                 description: String(localized: "Downloads web content. May trigger tracking links."),
@@ -24,6 +24,10 @@ struct PrivacySettingsSection: View {
                 description: String(localized: "Saves clips marked sensitive by apps, such as passwords and codes."),
                 isOn: $settings.captureSensitiveClips
             )
+        } header: {
+            Text(String(localized: "Privacy"))
+        } footer: {
+            Text(String(localized: "Clipboard history is excluded from device backups to protect sensitive clips. Use iCloud Sync to keep your history across devices."))
         }
     }
 }

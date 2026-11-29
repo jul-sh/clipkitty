@@ -10,6 +10,7 @@ struct CardView: View {
     let isSelectionMode: Bool
     let isSelected: Bool
     let onToggleSelection: () -> Void
+    let onRequestDelete: () -> Void
 
     @Environment(AppContainer.self) private var container
     @Environment(BrowserViewModel.self) private var viewModel
@@ -30,13 +31,15 @@ struct CardView: View {
         previewItemId: Binding<String?>,
         isSelectionMode: Bool = false,
         isSelected: Bool = false,
-        onToggleSelection: @escaping () -> Void = {}
+        onToggleSelection: @escaping () -> Void = {},
+        onRequestDelete: @escaping () -> Void
     ) {
         self.row = row
         _previewItemId = previewItemId
         self.isSelectionMode = isSelectionMode
         self.isSelected = isSelected
         self.onToggleSelection = onToggleSelection
+        self.onRequestDelete = onRequestDelete
     }
 
     /// Sans-serif card font honouring the user's typeface preference.
@@ -475,10 +478,7 @@ struct CardView: View {
         }
         .disabled(isShareLoading)
 
-        Button(role: .destructive) {
-            viewModel.deleteItem(itemId: metadata.itemId)
-            haptics.fire(.destructive)
-        } label: {
+        Button(role: .destructive, action: onRequestDelete) {
             Label(String(localized: "Delete"), systemImage: "trash")
         }
     }
@@ -618,10 +618,11 @@ private struct CardImagePreview: View {
             namespace: fullImageBytes == nil ? "card-thumbnail" : "card-full",
             itemId: itemId,
             data: fullImageBytes ?? thumbnailBytes,
+            fallbackData: fullImageBytes == nil ? nil : thumbnailBytes,
             // Fit shows the whole image and can never report wider than its
             // packed-row slot; see the note in `thumbnailPreview`.
             contentMode: .fit
-        ) {
+        ) { _ in
             // 16:9 stand-in so the card reserves a plausible image box until
             // the decode lands, instead of jumping from empty to full height.
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -701,7 +702,7 @@ private struct CardLinkPreview: View {
                     itemId: itemId,
                     data: imageData,
                     contentMode: .fill
-                ) {
+                ) { _ in
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(.secondary.opacity(0.1))
                         .frame(height: 140)

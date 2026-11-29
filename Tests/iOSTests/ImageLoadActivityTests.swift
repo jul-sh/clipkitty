@@ -86,7 +86,9 @@ final class ImageLoadActivityTests: XCTestCase {
     }
 
     func testDisplayDecodeDownsamplesAndChargesDecodedRasterBytes() async throws {
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 200))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 200), format: format)
         let data = try XCTUnwrap(renderer.image { context in
             UIColor.systemPink.setFill()
             context.fill(CGRect(x: 0, y: 0, width: 400, height: 200))
@@ -127,6 +129,23 @@ final class ImageLoadActivityTests: XCTestCase {
         )
         XCTAssertNil(DisplayImageDecoder.decodedByteCost(bytesPerRow: Int.max, height: 2))
         XCTAssertNil(DisplayImageDecoder.decodedByteCost(bytesPerRow: 0, height: 2))
+    }
+
+    func testPortraitPhotoRetriesWhenAlignedRasterExceedsBudget() async throws {
+        let size = CGSize(width: 4000, height: 6000)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let data = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.9) { context in
+            UIColor.systemPink.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+
+        let result = await DisplayImageDecodeCoordinator.decode(data)
+        let decoded = try XCTUnwrap(result)
+        XCTAssertGreaterThan(decoded.image.size.height, 3000)
+        XCTAssertGreaterThan(decoded.image.size.height, decoded.image.size.width)
+        XCTAssertLessThanOrEqual(decoded.decodedByteCost, DisplayImageDecodePolicy.standard.maximumDecodedByteCount)
     }
 
     func testAnimatedDisplayDecodeKeepsLegacyUIKitSemantics() async throws {

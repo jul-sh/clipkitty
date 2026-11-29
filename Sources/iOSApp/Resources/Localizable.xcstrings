@@ -1,6 +1,34 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Clipboard history is excluded from device backups to protect sensitive clips. Use iCloud Sync to keep your history across devices." : {
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Zum Schutz sensibler Inhalte wird der Verlauf der Zwischenablage nicht in Gerätesicherungen aufgenommen. Mit der iCloud-Synchronisierung bleibt dein Verlauf geräteübergreifend verfügbar." } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Clipboard history is excluded from device backups to protect sensitive clips. Use iCloud Sync to keep your history across devices." } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Para proteger el contenido sensible, el historial del portapapeles se excluye de las copias de seguridad del dispositivo. Usa la sincronización con iCloud para conservar tu historial en todos tus dispositivos." } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Pour protéger les éléments sensibles, l’historique du presse-papiers est exclu des sauvegardes de l’appareil. Utilisez la synchronisation iCloud pour retrouver votre historique sur tous vos appareils." } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "機密性の高いクリップを保護するため、クリップボード履歴はデバイスのバックアップに含まれません。複数のデバイスで同じ履歴を利用するには、iCloud 同期を使用してください。" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "민감한 클립을 보호하기 위해 클립보드 기록은 기기 백업에 포함되지 않습니다. 여러 기기에서 기록을 유지하려면 iCloud 동기화를 사용하세요." } },
+        "pt-BR" : { "stringUnit" : { "state" : "translated", "value" : "Para proteger os itens sensíveis, o histórico da área de transferência fica fora dos backups do dispositivo. Use a sincronização via iCloud para manter o histórico em todos os seus dispositivos." } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Чтобы защитить конфиденциальные данные, история буфера обмена исключена из резервных копий устройства. Используйте синхронизацию через iCloud, чтобы история была доступна на всех ваших устройствах." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "为保护敏感内容，剪贴板历史记录不会包含在设备备份中。使用 iCloud 同步，即可在不同设备上保留历史记录。" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "為保護敏感內容，剪貼簿記錄不會包含在裝置備份中。使用 iCloud 同步，即可在不同裝置上保留記錄。" } }
+      }
+    },
+    "Find in Note" : {
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "In Notiz suchen" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Find in Note" } },
+        "es" : { "stringUnit" : { "state" : "translated", "value" : "Buscar en la nota" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Rechercher dans la note" } },
+        "ja" : { "stringUnit" : { "state" : "translated", "value" : "メモ内を検索" } },
+        "ko" : { "stringUnit" : { "state" : "translated", "value" : "메모에서 찾기" } },
+        "pt-BR" : { "stringUnit" : { "state" : "translated", "value" : "Buscar na nota" } },
+        "ru" : { "stringUnit" : { "state" : "translated", "value" : "Поиск в заметке" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "在笔记中查找" } },
+        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "在筆記中尋找" } }
+      }
+    },
     "Autocorrect Notes": {
       "localizations": {
         "en": {

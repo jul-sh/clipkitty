@@ -26,6 +26,7 @@ struct PreviewScreen: View {
     @State private var isShareLoading = false
     @State private var shareTask: Task<Void, Never>?
     @State private var shareRequestID: UUID?
+    @State private var noteFindRequest: UUID?
 
     #if ENABLE_TEST_FIXTURES
         private let isUITestPreviewDebugEnabled = CommandLine.arguments.contains("--use-simulated-db")
@@ -41,6 +42,21 @@ struct PreviewScreen: View {
         selectionContent
             .navigationTitle(navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if let item = viewModel.selectedItemState?.item,
+                   item.itemMetadata.itemId == itemId,
+                   case .text = item.content
+                {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            noteFindRequest = UUID()
+                        } label: {
+                            Label(String(localized: "Find in Note"), systemImage: "magnifyingglass")
+                        }
+                        .accessibilityIdentifier("preview.findInNote")
+                    }
+                }
+            }
             .adaptiveActionBar {
                 actionBar
                     .padding(.bottom, dockedKeyboardInset)
@@ -169,6 +185,7 @@ struct PreviewScreen: View {
                 autocorrectionEnabled: settings.autocorrectNotes,
                 fontPreference: settings.fontPreference,
                 previewStyle: settings.previewFontPreference,
+                find: .enabled(request: noteFindRequest),
                 onTextChange: { newText in
                     viewModel.onTextEdit(
                         newText,
@@ -299,9 +316,17 @@ struct PreviewScreen: View {
                 namespace: "preview-image",
                 itemId: itemId,
                 data: data
-            ) {
-                ProgressView()
-                    .frame(maxWidth: .infinity, minHeight: 180)
+            ) { phase in
+                switch phase {
+                case .loading:
+                    ProgressView()
+                        .frame(maxWidth: .infinity, minHeight: 180)
+                case .unavailable:
+                    ContentUnavailableView(
+                        String(localized: "Unable to load preview"),
+                        systemImage: "photo.badge.exclamationmark"
+                    )
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 

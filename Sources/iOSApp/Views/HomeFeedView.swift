@@ -20,7 +20,7 @@ struct HomeFeedView: View {
     @State private var searchFocusRequestID = 0
     @State private var feedLayout: FeedLayout = .singleColumn
     @State private var selection = FeedSelectionState()
-    @State private var showDeleteConfirmation = false
+    @State private var deleteConfirmation: DeleteConfirmation?
     @State private var bulkCopyTask: Task<Void, Never>?
     @State private var bulkCopyRequestID: UUID?
     @State private var bulkShareTask: Task<Void, Never>?
@@ -28,6 +28,26 @@ struct HomeFeedView: View {
     /// Cards currently drawing an image placeholder; see
     /// `PendingImagePlaceholderCount` and `feedLoadPhase`.
     @State private var pendingImagePlaceholders = 0
+
+    private enum DeleteConfirmation {
+        case item(String)
+        case selection
+
+        var title: String {
+            switch self {
+            case .item: String(localized: "Delete Item")
+            case .selection: String(localized: "Delete Selected Items?")
+            }
+        }
+    }
+
+    private enum FeedPresentation {
+        case rows
+        case empty
+        case waiting
+        case loading
+        case failed(String)
+    }
 
     /// How the feed arranges clips, derived from the window geometry. The
     /// packed case carries the row width it was derived from, so packing can
@@ -138,15 +158,31 @@ struct HomeFeedView: View {
                 searchFocusRequestID += 1
             }
             .alert(
-                String(localized: "Delete Selected Items?"),
-                isPresented: $showDeleteConfirmation
-            ) {
+                deleteConfirmation?.title ?? "",
+                isPresented: Binding(
+                    get: { deleteConfirmation != nil },
+                    set: { if !$0 { deleteConfirmation = nil } }
+                ),
+                presenting: deleteConfirmation
+            ) { confirmation in
                 Button(String(localized: "Delete"), role: .destructive) {
-                    deleteSelectedItems()
+                    switch confirmation {
+                    case let .item(itemId):
+                        if viewModel.deleteItem(itemId: itemId) {
+                            haptics.fire(.destructive)
+                        }
+                    case .selection:
+                        deleteSelectedItems()
+                    }
                 }
                 Button(String(localized: "Cancel"), role: .cancel) {}
-            } message: {
-                Text(String(localized: "Are you sure you want to delete the selected items?"))
+            } message: { confirmation in
+                switch confirmation {
+                case .item:
+                    Text("Are you sure you want to delete this item?", comment: "Delete confirmation message")
+                case .selection:
+                    Text(String(localized: "Are you sure you want to delete the selected items?"))
+                }
             }
             .onDisappear {
                 cancelBulkCopy()
@@ -163,7 +199,7 @@ struct HomeFeedView: View {
                 onCopy: copySelectedItems,
                 onToggleBookmark: toggleBookmarkForSelectedItems,
                 onShare: shareSelectedItems,
-                onDelete: { showDeleteConfirmation = true }
+                onDelete: { deleteConfirmation = .selection }
             ))
         }
         return .browsing
@@ -171,35 +207,36 @@ struct HomeFeedView: View {
 
     @ViewBuilder
     private var feedContent: some View {
+        switch feedPresentation {
+        case .rows:
+            scrollableFeed
+        case .empty:
+            emptyFeed
+        case .waiting:
+            Color.clear
+        case .loading:
+            loadingView
+        case let .failed(message):
+            failedView(message: message)
+        }
+    }
+
+    private var feedPresentation: FeedPresentation {
         switch viewModel.contentState {
         case .idle:
-            Color.clear
-
-        case let .loading(_, previous, phase):
-            if previous != nil {
-                scrollableFeed
-            } else {
-                switch phase {
-                case .runningShowingSpinner:
-                    loadingView
-                case .debouncing, .runningWaitingForSpinner:
-                    Color.clear
-                }
-            }
-
+            .waiting
         case .loaded:
-            if filteredRows.isEmpty {
-                emptyFeed
-            } else {
-                scrollableFeed
-            }
-
-        case let .failed(_, message, previous):
-            if previous != nil {
-                scrollableFeed
-            } else {
-                failedView(message: message)
-            }
+            filteredRows.isEmpty ? .empty : .rows
+        case .loading(_, .some, _), .failed(_, _, .some):
+            // Keep the scroll view and its UIKit card hosts mounted during a
+            // refresh so a context menu on a surviving card stays open.
+            .rows
+        case .loading(_, nil, .runningShowingSpinner):
+            .loading
+        case .loading(_, nil, .debouncing), .loading(_, nil, .runningWaitingForSpinner):
+            .waiting
+        case let .failed(_, message, nil):
+            .failed(message)
         }
     }
 
@@ -436,7 +473,8 @@ struct HomeFeedView: View {
             onToggleSelection: {
                 cancelBulkCopy()
                 selection.toggleSelection(for: row.id)
-            }
+            },
+            onRequestDelete: { deleteConfirmation = .item(row.id) }
         )
     }
 

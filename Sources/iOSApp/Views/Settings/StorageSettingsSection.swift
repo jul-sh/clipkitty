@@ -65,6 +65,10 @@ private struct StorageSettingsScreen: View {
                     }
                 }
             }
+            .disabled({
+                if case .clearing = historyAction { return true }
+                return false
+            }())
 
             Section(String(localized: "History")) {
                 switch historyAction {
@@ -100,6 +104,12 @@ private struct StorageSettingsScreen: View {
                     }
                 }
             }
+            .disabled({
+                switch storageState {
+                case .loading, .pruning, .confirmingShrink: return true
+                case .ready, .loadFailed: return false
+                }
+            }())
         }
         .navigationTitle(String(localized: "Storage"))
         .navigationBarTitleDisplayMode(.inline)
@@ -248,6 +258,8 @@ private struct StorageSettingsScreen: View {
 
         switch result {
         case .success:
+            await loadDatabaseSize(committedLimitGB: container.settings.maxDatabaseSizeGB)
+            guard !Task.isCancelled else { return }
             historyAction = .idle
         case let .failure(error):
             historyAction = .failed(error.localizedDescription)
