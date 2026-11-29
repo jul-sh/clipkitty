@@ -5,6 +5,16 @@
         <link>https://jul-sh.github.io/clipkitty/appcast.xml</link>
         <language>en</language>
         <item>
+            <title>1.13.1547</title>
+            <pubDate>Sun, 29 Nov 2026 23:11:45 +0000</pubDate>
+            <link>https://jul-sh.github.io/clipkitty/</link>
+            <sparkle:channel>beta</sparkle:channel>
+            <sparkle:version>1547</sparkle:version>
+            <sparkle:shortVersionString>1.13.1547</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/jul-sh/clipkitty/releases/download/v1.13.1547-beta/ClipKitty.dmg" length="19953680" type="application/octet-stream" sparkle:edSignature="EfZD/hWBPB1bkxkCcXF2Y1czPVRD/P1ZFoU8ZNfbdi/1GsXCv00Fr3xIDnkm4XSUQ3cjeXZucMt588pcIR6GAQ=="/>
+        </item>
+        <item>
             <title>1.13.1542</title>
             <pubDate>Mon, 16 Nov 2026 23:39:38 +0000</pubDate>
             <link>https://jul-sh.github.io/clipkitty/</link>
