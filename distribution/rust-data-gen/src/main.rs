@@ -7,7 +7,6 @@
 //! Run with: cargo run
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use clap::Parser;
 use futures::StreamExt;
 use image::GenericImageView;
@@ -26,6 +25,7 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 
 #[derive(Parser, Debug)]
@@ -106,9 +106,9 @@ fn generate_thumbnail(image_data: &[u8], max_size: u32) -> Option<Vec<u8>> {
 /// Set item timestamp directly via SQL (for synthetic data generation)
 fn set_timestamp_direct(db_path: &str, item_id: i64, timestamp_unix: i64) -> Result<()> {
     let conn = rusqlite::Connection::open(db_path)?;
-    let timestamp =
-        chrono::DateTime::from_timestamp(timestamp_unix, 0).unwrap_or_else(|| chrono::Utc::now());
-    let timestamp_str = timestamp.format("%Y-%m-%d %H:%M:%S%.f").to_string();
+    let timestamp = OffsetDateTime::from_unix_timestamp(timestamp_unix)
+        .unwrap_or_else(|_| OffsetDateTime::now_utc());
+    let timestamp_str = purr::database::format_db_timestamp(timestamp);
     conn.execute(
         "UPDATE items SET timestamp = ?1 WHERE id = ?2",
         params![timestamp_str, item_id],
@@ -119,9 +119,9 @@ fn set_timestamp_direct(db_path: &str, item_id: i64, timestamp_unix: i64) -> Res
 /// Set item timestamp by string item_id (UUID) via SQL
 fn set_timestamp_by_item_id(db_path: &str, item_id: &str, timestamp_unix: i64) -> Result<()> {
     let conn = rusqlite::Connection::open(db_path)?;
-    let timestamp =
-        chrono::DateTime::from_timestamp(timestamp_unix, 0).unwrap_or_else(|| chrono::Utc::now());
-    let timestamp_str = timestamp.format("%Y-%m-%d %H:%M:%S%.f").to_string();
+    let timestamp = OffsetDateTime::from_unix_timestamp(timestamp_unix)
+        .unwrap_or_else(|_| OffsetDateTime::now_utc());
+    let timestamp_str = purr::database::format_db_timestamp(timestamp);
     conn.execute(
         "UPDATE items SET timestamp = ?1 WHERE item_id = ?2",
         params![timestamp_str, item_id],
@@ -226,8 +226,8 @@ fn save_image_direct(
     locale: &str,
 ) -> Result<i64> {
     let conn = rusqlite::Connection::open(db_path)?;
-    let now = chrono::Utc::now();
-    let timestamp_str = now.format("%Y-%m-%d %H:%M:%S%.f").to_string();
+    let now = OffsetDateTime::now_utc();
+    let timestamp_str = purr::database::format_db_timestamp(now);
 
     let hash_input = format!("{}{}{}", description, image_data.len(), locale);
     let mut hasher = DefaultHasher::new();
@@ -560,7 +560,7 @@ fn delete_english_demo_items(db_path: &str) -> Result<()> {
 }
 
 fn insert_demo_items(store: &ClipboardStore, db_path: &str, locale: Option<&str>) -> Result<()> {
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
 
     // Ensure the locale column exists in image_items table (migration from old schema)
     ensure_locale_column(db_path)?;
@@ -699,7 +699,7 @@ fn insert_demo_items(store: &ClipboardStore, db_path: &str, locale: Option<&str>
 /// Insert video-specific demo items for the intro video recording.
 /// Replaces the ClipKitty bullet-point item with video scene items.
 fn insert_video_items(store: &ClipboardStore, db_path: &str, locale: Option<&str>) -> Result<()> {
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
 
     // Delete the existing ClipKitty bullet-point item (it occupies the first position)
     let conn = rusqlite::Connection::open(db_path)?;
@@ -862,7 +862,7 @@ async fn main() -> Result<()> {
     );
     let taxonomy = Arc::new(taxonomy);
     let item_counter = Arc::new(AtomicUsize::new(0));
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
 
     let stream = futures::stream::unfold(0, |state| {
         if state >= target_total {

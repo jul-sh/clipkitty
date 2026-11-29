@@ -126,7 +126,7 @@ pub fn ensure_synthetic_benchmark_fixture(
     let db = Database::open(db_path)?;
     let mut rng = StdRng::seed_from_u64(FIXTURE_SEED);
     let mut total_text_bytes = 0usize;
-    let base_timestamp = chrono::Utc::now().timestamp();
+    let base_timestamp = time::OffsetDateTime::now_utc().unix_timestamp();
 
     for (ordinal, spec) in fixture_specs().into_iter().enumerate() {
         let (app_name, bundle_id) = SOURCE_APPS[rng.random_range(0..SOURCE_APPS.len())];

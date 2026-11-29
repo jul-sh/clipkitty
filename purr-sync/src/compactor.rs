@@ -15,9 +15,9 @@ use crate::types::{
     COMPACTION_EVENT_THRESHOLD, COMPACTION_PAYLOAD_THRESHOLD, TOMBSTONE_COMPACTION_AGE_SECS,
     TOMBSTONE_SNAPSHOT_RETENTION_SECS,
 };
-use chrono::Utc;
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
+use time::OffsetDateTime;
 
 /// Result of a compaction attempt on a single item.
 #[derive(Debug, PartialEq, Eq)]
@@ -48,7 +48,7 @@ pub fn needs_compaction(sync: &SyncStore, item_id: &str) -> SyncResult<bool> {
         return Ok(true);
     }
 
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     if let Some(oldest) = sync.oldest_uncompacted_event_time(item_id)? {
         if now - oldest >= COMPACTION_AGE_THRESHOLD_SECS {
             return Ok(true);
@@ -158,7 +158,7 @@ pub fn compact_all(pool: &Pool<SqliteConnectionManager>) -> SyncResult<usize> {
 /// can still recover via full resync.
 pub fn purge_retained_events(pool: &Pool<SqliteConnectionManager>) -> SyncResult<usize> {
     let sync = SyncStore::new(pool);
-    let threshold = Utc::now().timestamp() - COMPACTED_EVENT_RETENTION_SECS;
+    let threshold = OffsetDateTime::now_utc().unix_timestamp() - COMPACTED_EVENT_RETENTION_SECS;
     let purgeable_ids = sync.fetch_checkpoint_safe_purgeable_events(threshold)?;
     if purgeable_ids.is_empty() {
         return Ok(0);
@@ -170,7 +170,7 @@ pub fn purge_retained_events(pool: &Pool<SqliteConnectionManager>) -> SyncResult
 /// Delete tombstone snapshots that have exceeded retention.
 pub fn purge_tombstone_snapshots(pool: &Pool<SqliteConnectionManager>) -> SyncResult<usize> {
     let sync = SyncStore::new(pool);
-    let threshold = Utc::now().timestamp() - TOMBSTONE_SNAPSHOT_RETENTION_SECS;
+    let threshold = OffsetDateTime::now_utc().unix_timestamp() - TOMBSTONE_SNAPSHOT_RETENTION_SECS;
     let all_snapshots = sync.fetch_all_snapshots()?;
     let mut purged = 0;
 

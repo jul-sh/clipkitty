@@ -291,7 +291,7 @@ fn apply_item_deleted(
 
             ApplyResult::Applied(ProjectionDelta {
                 new_aggregate: ItemAggregate::Tombstoned(TombstoneState {
-                    deleted_at_unix: chrono::Utc::now().timestamp(),
+                    deleted_at_unix: time::OffsetDateTime::now_utc().unix_timestamp(),
                     versions: new_versions,
                     content_type: live.snapshot.content_type.clone(),
                 }),
@@ -489,7 +489,7 @@ fn fork_from_text_edit(aggregate: &ItemAggregate, new_text: &str) -> ApplyResult
             if let TypeSpecificData::Text { ref mut value } = snap.type_specific {
                 *value = new_text.to_string();
             }
-            snap.timestamp_unix = chrono::Utc::now().timestamp();
+            snap.timestamp_unix = time::OffsetDateTime::now_utc().unix_timestamp();
             snap
         }
         ItemAggregate::Tombstoned(tomb) => ItemSnapshotData {
@@ -498,7 +498,7 @@ fn fork_from_text_edit(aggregate: &ItemAggregate, new_text: &str) -> ApplyResult
             content_hash: crate::util::content_hash(new_text),
             source_app: None,
             source_app_bundle_id: None,
-            timestamp_unix: chrono::Utc::now().timestamp(),
+            timestamp_unix: time::OffsetDateTime::now_utc().unix_timestamp(),
             is_bookmarked: false,
             thumbnail_base64: None,
             color_rgba: None,

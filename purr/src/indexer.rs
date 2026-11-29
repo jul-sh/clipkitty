@@ -23,7 +23,7 @@ use crate::search_admission::{
     TailEvidence, TailScanBudget, TailVerifyQuery, LITERAL_SEQUENCE_SIGNAL, MAX_WEAK_SIGNAL_WORDS,
     PROXIMITY_BOOST_SCALE, TAIL_SCAN_BUDGET_UNITS, WEAK_WORD_MATCH_SIGNAL, WORD_MATCH_SIGNAL,
 };
-use chrono::Utc;
+use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 /// Index version - bump this when schema changes to trigger automatic rebuild.
@@ -1188,7 +1188,7 @@ impl Indexer {
                 .as_ref()
                 .map(OwnedPrefixPreferenceQuery::as_borrowed),
         };
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let phase_two_head = PhaseOneAdmissionPolicy::select_phase_two_head(&candidates);
         let head_indices: HashSet<usize> = phase_two_head.indices().iter().copied().collect();
         let PhaseTwoRun {
@@ -1425,7 +1425,7 @@ impl Indexer {
         let reader = self.reader.read();
         let searcher = reader.searcher();
         let final_query = self.build_phase_one_query(plan);
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let mut collapsed = Vec::new();
 
         // Escalation re-runs the collector with a larger `limit`, and the
@@ -2636,7 +2636,7 @@ mod tests {
     #[test]
     fn tail_admission_rescues_prefix_variant_when_head_full_of_exact_matches() {
         let indexer = Indexer::new_in_memory().unwrap();
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         index_dense_exact_history(&indexer, "error log entry", now);
         indexer
             .add_document("variant", "404 errors spiking on prod", now - 300)
@@ -2671,7 +2671,7 @@ mod tests {
         // the frontier still carries word evidence, or the variant is never
         // recalled and tail rescue cannot see it.
         let indexer = Indexer::new_in_memory().unwrap();
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         for i in 0..300i64 {
             indexer
                 .add_document(
@@ -2703,7 +2703,7 @@ mod tests {
     #[test]
     fn tail_admission_rescues_non_final_prefix_match_when_head_full() {
         let indexer = Indexer::new_in_memory().unwrap();
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         index_dense_exact_history(&indexer, "clip man notes", now);
         indexer
             .add_document("variant", "clipboard manager settings", now - 300)
@@ -2728,7 +2728,7 @@ mod tests {
     #[test]
     fn tail_admission_rescues_substring_match_when_head_full() {
         let indexer = Indexer::new_in_memory().unwrap();
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         index_dense_exact_history(&indexer, "board meeting notes", now);
         indexer
             .add_document("variant", "clipboard manager", now - 300)
@@ -2747,7 +2747,7 @@ mod tests {
     #[test]
     fn tail_admission_rescues_typo_match_when_head_full() {
         let indexer = Indexer::new_in_memory().unwrap();
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         index_dense_exact_history(&indexer, "riverside cafe", now);
         indexer
             .add_document("variant", "riversde park", now - 300)
@@ -2769,7 +2769,7 @@ mod tests {
         // but matches no word class; it must stay dropped in dense and small
         // histories alike (consistent with Phase 2's NoMatch).
         let dense = Indexer::new_in_memory().unwrap();
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         index_dense_exact_history(&dense, "error log entry", now);
         dense
             .add_document("noise", "burrows mirror", now - 300)
@@ -2810,7 +2810,7 @@ mod tests {
     #[test]
     fn rescued_items_beyond_rescue_limit_still_admitted() {
         let indexer = Indexer::new_in_memory().unwrap();
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         index_dense_exact_history(&indexer, "error log entry", now);
         for i in 0..20i64 {
             indexer
@@ -2889,7 +2889,7 @@ mod tests {
     /// controls how much budget each failed tail scan burns.
     fn claim3_index(noise_count: i64, noise_bytes: usize) -> Indexer {
         let indexer = Indexer::new_in_memory().unwrap();
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let filler_repeats = noise_bytes / 9;
         let filler = "abcdefgh ".repeat(filler_repeats.max(1));
         for i in 0..noise_count {
@@ -2945,7 +2945,7 @@ mod tests {
         // rescue-eligible tail candidates must scan first, and a single-word
         // query must skip rejected-head rescans outright.
         let indexer = Indexer::new_in_memory().unwrap();
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let filler = "abcdefgh ".repeat((30 * 1024) / 9);
         for i in 0..80i64 {
             indexer
@@ -3049,7 +3049,7 @@ mod tests {
         // first and then discards, so the buried match is lost; pushing the
         // filter into recall must surface it.
         let indexer = Indexer::new_in_memory().unwrap();
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         for i in 0..400i64 {
             indexer
                 .add_document(
@@ -3224,7 +3224,7 @@ mod tests {
             ("@run", "@RunWith(JUnit4::class)", "run"),
         ] {
             let indexer = Indexer::new_in_memory().unwrap();
-            let now = Utc::now().timestamp();
+            let now = OffsetDateTime::now_utc().unix_timestamp();
             indexer
                 .add_document("literal", literal_content, now - 8 * 86_400)
                 .unwrap();

@@ -16,7 +16,7 @@ serde_json = "*"
 schemars = "*"
 indicatif = "*"
 rand = "0.8"
-chrono = { version = "*", features = ["serde"] }
+time.workspace = true
 rusqlite = { version = "*", features = ["bundled", "modern_sqlite"] }
 image = { version = "*", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 futures = "*"

@@ -24,12 +24,12 @@ r2d2 = "*"
 r2d2_sqlite = "*"
 once_cell = "*"
 thiserror = "*"
-chrono = { version = "*", features = ["serde"] }
+time = { workspace = true, features = ["formatting", "large-dates", "macros", "parsing"] }
 serde = { version = "*", features = ["derive"] }
 serde_json = "*"
 base64 = "*"
 parking_lot = "*"
-url = "*"
+url = "2.5.9"
 csscolorparser = "*"
 uniffi = { version = "*", features = ["cli"] }
 validator = { version = "0.16", features = ["derive", "unic"] }
@@ -50,12 +50,11 @@ purr-sync = { path = "../purr-sync", optional = true }
 
 [features]
 default = ["serde", "sync"]
-serde = ["chrono/serde"]
+serde = []
 sync = ["dep:purr-sync"]
 perf-log = []
 
 [dev-dependencies]
 tempfile = "*"
 rusqlite = { version = "*", features = ["bundled"] }
-chrono = "*"
 demo-data = { path = "../distribution/demo-data" }

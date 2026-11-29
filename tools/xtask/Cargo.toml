@@ -16,7 +16,7 @@ path = "src/main.rs"
 anyhow = "1"
 base64 = "0.22"
 camino = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+time = { workspace = true, features = ["formatting", "large-dates", "local-offset", "macros", "parsing"] }
 clap = { version = "4", features = ["derive"] }
 csv = "1"
 roxmltree = "0.20"

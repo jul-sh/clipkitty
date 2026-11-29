@@ -772,11 +772,10 @@ async fn video_fast_scene_ranks_image_first_without_filter() {
     // ranking relies on and cannot be reproduced with insertion delays.
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let base = chrono::Utc::now();
+        let base = time::OffsetDateTime::now_utc();
         let backdate = |content: &str, offset: i64| {
-            let timestamp = (base + chrono::Duration::seconds(offset))
-                .format("%Y-%m-%d %H:%M:%S%.f")
-                .to_string();
+            let timestamp =
+                purr::database::format_db_timestamp(base + time::Duration::seconds(offset));
             let updated = conn
                 .execute(
                     "UPDATE items SET timestamp = ?1 WHERE content = ?2",

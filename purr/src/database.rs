@@ -10,14 +10,18 @@ use crate::interface::{
 };
 use crate::models::StoredItem;
 use crate::search::{generate_preview_for_profile, SNIPPET_CONTEXT_CHARS};
-use chrono::{DateTime, TimeZone, Utc};
 use parking_lot::RwLock;
 use r2d2::{Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 use std::path::Path;
 use thiserror::Error;
+use time::{
+    format_description::BorrowedFormatItem, macros::format_description, OffsetDateTime,
+    PrimitiveDateTime, UtcOffset,
+};
 
 #[derive(Error, Debug)]
 pub enum DatabaseError {
@@ -198,12 +202,36 @@ fn hydrate_item_metadata_tags<'a>(
     Ok(())
 }
 
-/// Parse timestamp string from database to DateTime<Utc>
-fn parse_db_timestamp(timestamp_str: &str) -> DateTime<Utc> {
-    chrono::NaiveDateTime::parse_from_str(timestamp_str, "%Y-%m-%d %H:%M:%S%.f")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(timestamp_str, "%Y-%m-%d %H:%M:%S"))
-        .map(|dt| Utc.from_utc_datetime(&dt))
-        .unwrap_or_else(|_| Utc::now())
+const DB_TIMESTAMP_SECONDS: &[BorrowedFormatItem<'_>] =
+    format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+const DB_TIMESTAMP: &[BorrowedFormatItem<'_>] =
+    format_description!("[year]-[month]-[day] [hour]:[minute]:[second][optional [.[subsecond]]]");
+
+fn parse_db_timestamp(timestamp_str: &str) -> OffsetDateTime {
+    PrimitiveDateTime::parse(timestamp_str, DB_TIMESTAMP)
+        .map(PrimitiveDateTime::assume_utc)
+        .unwrap_or_else(|_| OffsetDateTime::now_utc())
+}
+
+/// Encode UTC timestamps in the existing SQLite text format.
+pub fn format_db_timestamp(timestamp: OffsetDateTime) -> String {
+    let timestamp = timestamp.to_offset(UtcOffset::UTC);
+    let mut value = timestamp
+        .format(DB_TIMESTAMP_SECONDS)
+        .expect("the format uses only components present in OffsetDateTime");
+    let nanos = timestamp.nanosecond();
+    if nanos != 0 {
+        // Keep the fractional precision already used by existing databases.
+        let (fraction, width) = if nanos % 1_000_000 == 0 {
+            (nanos / 1_000_000, 3)
+        } else if nanos % 1_000 == 0 {
+            (nanos / 1_000, 6)
+        } else {
+            (nanos, 9)
+        };
+        write!(value, ".{fraction:0width$}").expect("writing to a String cannot fail");
+    }
+    value
 }
 
 fn table_column_not_null(
@@ -859,11 +887,9 @@ impl Database {
     }
 
     fn base_item_fields(item: &StoredItem) -> (String, String, String) {
-        let timestamp = Utc
-            .timestamp_opt(item.timestamp_unix, 0)
-            .single()
-            .unwrap_or_else(Utc::now);
-        let timestamp_str = timestamp.format("%Y-%m-%d %H:%M:%S%.f").to_string();
+        let timestamp = OffsetDateTime::from_unix_timestamp(item.timestamp_unix)
+            .unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let timestamp_str = format_db_timestamp(timestamp);
         let content_type = item.content.database_type().to_string();
         let content_text = item.content.text_content().to_string();
         (timestamp_str, content_type, content_text)
@@ -991,9 +1017,9 @@ impl Database {
     }
 
     /// Update the timestamp of an existing item
-    pub fn update_timestamp(&self, id: i64, timestamp: DateTime<Utc>) -> DatabaseResult<()> {
+    pub fn update_timestamp(&self, id: i64, timestamp: OffsetDateTime) -> DatabaseResult<()> {
         let conn = self.get_conn()?;
-        let timestamp_str = timestamp.format("%Y-%m-%d %H:%M:%S%.f").to_string();
+        let timestamp_str = format_db_timestamp(timestamp);
         conn.execute(
             "UPDATE items SET timestamp = ?1 WHERE id = ?2",
             params![timestamp_str, id],
@@ -1083,7 +1109,7 @@ impl Database {
     /// `item_tags`, so the caller must `hydrate` before the metadata is usable.
     pub(crate) fn fetch_browse_row_metadata(
         &self,
-        before_timestamp: Option<DateTime<Utc>>,
+        before_timestamp: Option<OffsetDateTime>,
         limit: usize,
         filter: Option<&ContentTypeFilter>,
         tag: Option<&ItemTag>,
@@ -1134,7 +1160,7 @@ impl Database {
         // the limit.
         let mut param_values: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(ts) = before_timestamp {
-            param_values.push(ts.format("%Y-%m-%d %H:%M:%S%.f").to_string().into());
+            param_values.push(format_db_timestamp(ts).into());
         }
         param_values.extend(type_filter_params);
         if let Some(tag) = tag {
@@ -2101,7 +2127,7 @@ impl Database {
             item_id,
             content,
             content_hash,
-            timestamp_unix: timestamp.timestamp(),
+            timestamp_unix: timestamp.unix_timestamp(),
             source_app,
             source_app_bundle_id,
             thumbnail,
@@ -2262,7 +2288,7 @@ impl Database {
                 icon,
                 source_app,
                 source_app_bundle_id,
-                timestamp_unix: timestamp.timestamp(),
+                timestamp_unix: timestamp.unix_timestamp(),
                 tags: Vec::new(),
             },
         })
@@ -2296,7 +2322,7 @@ impl Database {
                     icon,
                     source_app,
                     source_app_bundle_id,
-                    timestamp_unix: timestamp.timestamp(),
+                    timestamp_unix: timestamp.unix_timestamp(),
                     tags: Vec::new(),
                 },
             },
@@ -2776,6 +2802,21 @@ mod tests {
 
         // Empty input is a no-op, not an error.
         assert_eq!(db.delete_items_by_ids(&[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn sqlite_timestamps_preserve_existing_fractional_precision() {
+        for (text, nanosecond) in [
+            ("2026-03-28 17:44:11", 0),
+            ("2026-03-28 17:44:11.003", 3_000_000),
+            ("2026-03-28 17:44:11.003100", 3_100_000),
+            ("2026-03-28 17:44:11.003100045", 3_100_045),
+        ] {
+            let timestamp = parse_db_timestamp(text);
+            assert_eq!(timestamp.unix_timestamp(), 1_774_719_851);
+            assert_eq!(timestamp.nanosecond(), nanosecond);
+            assert_eq!(format_db_timestamp(timestamp), text);
+        }
     }
 
     #[test]

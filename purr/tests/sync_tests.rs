@@ -104,7 +104,7 @@ fn live_aggregate(snapshot: ItemSnapshotData, versions: VersionVector) -> ItemAg
 
 fn tombstone_aggregate(content_type: &str, versions: VersionVector) -> ItemAggregate {
     ItemAggregate::Tombstoned(TombstoneState {
-        deleted_at_unix: chrono::Utc::now().timestamp(),
+        deleted_at_unix: time::OffsetDateTime::now_utc().unix_timestamp(),
         versions,
         content_type: content_type.to_string(),
     })
@@ -1130,7 +1130,7 @@ mod compaction_tests {
 
     fn seed_item_with_events(db: &Database, global_id: &str, n_events: usize) {
         let sync = SyncStore::new(&db.pool().unwrap());
-        let recorded_at_base = chrono::Utc::now().timestamp();
+        let recorded_at_base = time::OffsetDateTime::now_utc().unix_timestamp();
 
         // Create the item.
         let mut create_event = ItemEvent::new_local(
@@ -1980,7 +1980,7 @@ mod compaction_audit_tests {
         .unwrap();
 
         // Add an event with old timestamp (8 days ago).
-        let old_timestamp = chrono::Utc::now().timestamp() - (8 * 24 * 3600);
+        let old_timestamp = time::OffsetDateTime::now_utc().unix_timestamp() - (8 * 24 * 3600);
         let event_id = uuid::Uuid::new_v4().to_string();
         let event = ItemEvent::from_stored(
             event_id,
@@ -2011,7 +2011,7 @@ mod compaction_audit_tests {
         let gid = "tombstoned-item";
 
         // Create tombstoned snapshot (31+ days old).
-        let old_delete_time = chrono::Utc::now().timestamp() - (31 * 24 * 3600);
+        let old_delete_time = time::OffsetDateTime::now_utc().unix_timestamp() - (31 * 24 * 3600);
         let tomb_agg = ItemAggregate::Tombstoned(TombstoneState {
             deleted_at_unix: old_delete_time,
             versions: VersionVector {
@@ -2044,7 +2044,7 @@ mod compaction_audit_tests {
             gid.to_string(),
             "device-A",
             ItemEventPayload::ItemTouched {
-                new_last_used_at_unix: chrono::Utc::now().timestamp(),
+                new_last_used_at_unix: time::OffsetDateTime::now_utc().unix_timestamp(),
                 base_touch_version: 1,
             },
         );
@@ -2102,7 +2102,7 @@ mod compaction_audit_tests {
         compactor::compact_item(&db.pool().unwrap(), gid).unwrap();
 
         // Purge with a threshold far in the future so all compacted events are "old".
-        let future_threshold = chrono::Utc::now().timestamp() + 100000;
+        let future_threshold = time::OffsetDateTime::now_utc().unix_timestamp() + 100000;
         let purged = sync
             .delete_compacted_events_before(future_threshold)
             .unwrap();
@@ -2115,8 +2115,8 @@ mod compaction_audit_tests {
         let sync = SyncStore::new(&db.pool().unwrap());
 
         // Create a very old tombstone.
-        let old_delete_time =
-            chrono::Utc::now().timestamp() - (TOMBSTONE_SNAPSHOT_RETENTION_SECS + 1);
+        let old_delete_time = time::OffsetDateTime::now_utc().unix_timestamp()
+            - (TOMBSTONE_SNAPSHOT_RETENTION_SECS + 1);
         let tomb_agg = ItemAggregate::Tombstoned(TombstoneState {
             deleted_at_unix: old_delete_time,
             versions: default_versions(),
@@ -2134,7 +2134,7 @@ mod compaction_audit_tests {
 
         // Create a recent tombstone.
         let recent_agg = ItemAggregate::Tombstoned(TombstoneState {
-            deleted_at_unix: chrono::Utc::now().timestamp(),
+            deleted_at_unix: time::OffsetDateTime::now_utc().unix_timestamp(),
             versions: default_versions(),
             content_type: "text".to_string(),
         });
@@ -3017,7 +3017,7 @@ mod replay_audit_tests {
         sync.mark_events_compacted(&[created.event_id.as_str()])
             .unwrap();
 
-        let aged_recorded_at = chrono::Utc::now().timestamp() - (31 * 24 * 3600);
+        let aged_recorded_at = time::OffsetDateTime::now_utc().unix_timestamp() - (31 * 24 * 3600);
         let conn = db.pool().unwrap().get().unwrap();
         conn.execute(
             "UPDATE sync_events SET recorded_at = ?1 WHERE event_id = ?2",
@@ -3496,7 +3496,7 @@ mod forward_compat_tests {
             item_id: "item-fwd".to_string(),
             origin_device_id: "device-future".to_string(),
             schema_version: 999,
-            recorded_at: chrono::Utc::now().timestamp(),
+            recorded_at: time::OffsetDateTime::now_utc().unix_timestamp(),
             payload: ItemEventPayload::TextEdited {
                 new_text: "from the future".to_string(),
                 base_content_version: 1,
@@ -3530,7 +3530,7 @@ mod forward_compat_tests {
             "item-unknown".to_string(),
             "device-future".to_string(),
             SYNC_SCHEMA_VERSION,
-            chrono::Utc::now().timestamp(),
+            time::OffsetDateTime::now_utc().unix_timestamp(),
             "new_payload_type_v2",
             r#"{"some_field": "some_value"}"#,
         )

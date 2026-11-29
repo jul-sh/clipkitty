@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
-use chrono::{Duration as ChronoDuration, Local, NaiveDateTime};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
+use time::{macros::format_description, OffsetDateTime, PrimitiveDateTime};
 use uuid::Uuid;
 
 use crate::cli::{MarketingCmd, ScreenshotPlatform};
@@ -1154,7 +1154,7 @@ fn inject_images_impl(
         Connection::open(db_path.as_std_path()).with_context(|| format!("opening {db_path}"))?;
     ensure_locale_column(&conn)?;
 
-    let base_timestamp: NaiveDateTime = conn
+    let base_timestamp = conn
         .query_row(
             "SELECT MAX(timestamp) FROM items WHERE contentType != 'image'",
             [],
@@ -1162,7 +1162,10 @@ fn inject_images_impl(
         )?
         .as_deref()
         .and_then(parse_db_timestamp)
-        .unwrap_or_else(|| Local::now().naive_local());
+        .unwrap_or_else(|| {
+            let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+            PrimitiveDateTime::new(now.date(), now.time())
+        });
 
     let tx = conn.transaction()?;
     let mut inserted = 0usize;
@@ -1202,8 +1205,10 @@ fn inject_images_impl(
         let image_data = injectable_image_bytes(&image_path)?;
         let thumbnail = fs::read(thumb_path.as_std_path()).ok();
         let timestamp =
-            base_timestamp + ChronoDuration::seconds(item.offset_seconds.unwrap_or(-3600));
-        let timestamp = timestamp.format("%Y-%m-%d %H:%M:%S").to_string();
+            base_timestamp + time::Duration::seconds(item.offset_seconds.unwrap_or(-3600));
+        let timestamp = timestamp.format(format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second]"
+        ))?;
         let content_hash = stable_hash(&(description.as_str(), image_data.len(), locale.as_code()));
         let item_uuid = Uuid::new_v4().to_string();
 
@@ -1370,13 +1375,14 @@ fn ensure_locale_column(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn parse_db_timestamp(raw: &str) -> Option<NaiveDateTime> {
-    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"] {
-        if let Ok(timestamp) = NaiveDateTime::parse_from_str(raw, format) {
-            return Some(timestamp);
-        }
-    }
-    None
+fn parse_db_timestamp(raw: &str) -> Option<PrimitiveDateTime> {
+    PrimitiveDateTime::parse(
+        raw,
+        format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second][optional [.[subsecond]]]"
+        ),
+    )
+    .ok()
 }
 
 fn stable_hash(value: &impl Hash) -> String {

@@ -4,7 +4,7 @@ use crate::interface::{
     ClipKittyError, ItemTag, LinkMetadataPayload, LinkMetadataState, NewFileInput,
 };
 use crate::models::StoredItem;
-use chrono::Utc;
+use time::OffsetDateTime;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Outcome types — callers use these to decide what sync events to emit.
@@ -211,9 +211,9 @@ pub(crate) fn update_timestamp(
     indexer: &Indexer,
     item_id: i64,
 ) -> Result<TouchOutcome, ClipKittyError> {
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     db.update_timestamp(item_id, now)?;
-    let timestamp_unix = now.timestamp();
+    let timestamp_unix = now.unix_timestamp();
 
     if let Some(item) = get_stored_item(db, item_id)? {
         let index_result = indexer
@@ -307,15 +307,19 @@ fn dedupe_or_insert_and_index(
 ) -> Result<InsertOutcome, ClipKittyError> {
     if let Some(existing) = db.find_by_hash(&item.content_hash)? {
         if let Some(id) = existing.id {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             db.update_timestamp(id, now)?;
-            indexer.add_document(&existing.item_id, &index_text(&existing), now.timestamp())?;
+            indexer.add_document(
+                &existing.item_id,
+                &index_text(&existing),
+                now.unix_timestamp(),
+            )?;
             indexer.commit()?;
 
             return Ok(InsertOutcome::Deduplicated {
                 existing_id: id,
                 item_id: existing.item_id.clone(),
-                touched_at_unix: now.timestamp(),
+                touched_at_unix: now.unix_timestamp(),
             });
         }
     }

@@ -17,10 +17,10 @@ use crate::types::{
     ItemEventPayload, DEFERRED_EVENT_MAX_AGE_SECS, FLAG_NEEDS_FULL_RESYNC,
     FULL_RESYNC_ESCALATION_INTERVAL_SECS, SYNC_SCHEMA_VERSION,
 };
-use chrono::Utc;
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use time::OffsetDateTime;
 
 /// Maximum deferred event retries before marking full resync needed.
 const MAX_DEFERRED_RETRY_ROUNDS: usize = 3;
@@ -343,7 +343,7 @@ fn retry_deferred_events(
     // Age out deferred events that have waited longer than we are willing to.
     // Nothing can deliver their missing prerequisite as a raw event any more, so
     // holding them only keeps re-arming the escalation below.
-    let age_threshold = Utc::now().timestamp() - DEFERRED_EVENT_MAX_AGE_SECS;
+    let age_threshold = OffsetDateTime::now_utc().unix_timestamp() - DEFERRED_EVENT_MAX_AGE_SECS;
     result.deferred_events_aged_out = sync.purge_deferred_events_before(age_threshold)?;
 
     // If deferred events still remain, escalate to a full resync — but at most
@@ -354,7 +354,7 @@ fn retry_deferred_events(
     // token expiry is driven by Swift from the CloudKit error and never consults
     // this flag or this timestamp, so it is unaffected.
     if sync.count_deferred_events()? > 0 {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let throttled = matches!(
             sync.latest_full_resync_at()?,
             Some(last) if now.saturating_sub(last) < FULL_RESYNC_ESCALATION_INTERVAL_SECS

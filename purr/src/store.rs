@@ -1621,7 +1621,8 @@ impl ClipboardStore {
         let _permit = self.admission.admit()?;
         use purr_sync::store::SyncStore;
 
-        let threshold = chrono::Utc::now().timestamp() - (max_age_days as i64 * 86400);
+        let threshold =
+            time::OffsetDateTime::now_utc().unix_timestamp() - (max_age_days as i64 * 86400);
         let sync = SyncStore::new(&self.db.pool()?);
         let ids = sync.fetch_checkpoint_safe_purgeable_events(threshold)?;
         Ok(ids)
@@ -1997,7 +1998,7 @@ mod tests {
     #[tokio::test]
     async fn update_timestamp_refreshes_search_ranking_timestamp() {
         let store = ClipboardStore::new_in_memory().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let first = insert_indexed_text_with_timestamp(&store, "this is a test 1", now - 10);
         let second = insert_indexed_text_with_timestamp(&store, "this is a test 2", now - 5);
         store.indexer.commit().unwrap();
@@ -2029,7 +2030,7 @@ mod tests {
         // search cancels the previous in-flight one, so each UI surface must
         // funnel interactive searches through a single owner.
         let store = ClipboardStore::new_in_memory().unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         for i in 0..100i64 {
             insert_indexed_text_with_timestamp(&store, &format!("invoice draft {i}"), now - i);
         }

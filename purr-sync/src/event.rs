@@ -1,8 +1,8 @@
 //! Sync event envelope — the immutable record of a single mutation.
 
 use crate::types::{ItemEventPayload, SYNC_SCHEMA_VERSION};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// An immutable event record describing one mutation to one logical item.
@@ -24,7 +24,7 @@ impl ItemEvent {
             item_id,
             origin_device_id: device_id.to_string(),
             schema_version: SYNC_SCHEMA_VERSION,
-            recorded_at: Utc::now().timestamp(),
+            recorded_at: OffsetDateTime::now_utc().unix_timestamp(),
             payload,
         }
     }

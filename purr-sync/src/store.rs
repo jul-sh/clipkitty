@@ -9,10 +9,10 @@ use crate::types::{
     CheckpointState, DeferredReason, IndexQueueEntry, IndexQueueOperation, ItemEventPayload,
     VersionVector, FLAG_INDEX_DIRTY, INDEX_QUEUE_RESET_KEY, REPLAY_RESYNC_DEVICE_ID,
 };
-use chrono::Utc;
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::params;
+use time::OffsetDateTime;
 
 /// Sync-specific persistence operations layered on top of a shared pool.
 pub struct SyncStore {
@@ -495,7 +495,7 @@ impl SyncStore {
     /// Mark a snapshot as uploaded to CloudKit.
     pub fn mark_snapshot_uploaded(&self, item_id: &str) -> SyncResult<()> {
         let conn = self.get_conn()?;
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         conn.execute(
             "UPDATE sync_snapshots SET uploaded = 1, uploaded_at = ?1 WHERE item_id = ?2",
             params![now, item_id],
@@ -733,7 +733,7 @@ impl SyncStore {
                 event.payload_type(),
                 event.payload_data(),
                 reason_str,
-                Utc::now().timestamp(),
+                OffsetDateTime::now_utc().unix_timestamp(),
             ],
         )?;
         Ok(())
@@ -863,7 +863,7 @@ impl SyncStore {
         let conn = self.get_conn()?;
         conn.execute(
             "INSERT OR IGNORE INTO sync_dedup (event_id, applied_at) VALUES (?1, ?2)",
-            params![event_id, Utc::now().timestamp()],
+            params![event_id, OffsetDateTime::now_utc().unix_timestamp()],
         )?;
         Ok(())
     }
@@ -883,7 +883,7 @@ impl SyncStore {
         device_id: &str,
         zone_change_token: Option<&[u8]>,
     ) -> SyncResult<()> {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let conn = self.get_conn()?;
         conn.execute(
             r#"INSERT INTO sync_device_state
@@ -907,7 +907,7 @@ impl SyncStore {
         device_id: &str,
         zone_change_token: Option<&[u8]>,
     ) -> SyncResult<()> {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let conn = self.get_conn()?;
         conn.execute(
             r#"INSERT INTO sync_device_state
@@ -942,7 +942,7 @@ impl SyncStore {
     /// silent no-op on a device that had never persisted a zone token, which
     /// left the escalation rate limiter with nothing to read.
     pub fn mark_full_resync(&self, device_id: &str) -> SyncResult<()> {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let conn = self.get_conn()?;
         conn.execute(
             r#"INSERT INTO sync_device_state
@@ -1004,7 +1004,7 @@ impl SyncStore {
 
     /// Set a dirty flag.
     pub fn set_dirty_flag(&self, flag_name: &str, value: bool) -> SyncResult<()> {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let conn = self.get_conn()?;
         conn.execute(
             r#"INSERT INTO sync_dirty_flags (flag_name, flag_value, updated_at)
@@ -1025,7 +1025,7 @@ impl SyncStore {
         operation: IndexQueueOperation,
     ) -> SyncResult<()> {
         debug_assert_ne!(operation, IndexQueueOperation::Reset);
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let conn = self.get_conn()?;
         conn.execute(
             r#"INSERT INTO sync_index_queue (queue_key, operation, item_id, updated_at)
@@ -1040,7 +1040,7 @@ impl SyncStore {
     }
 
     pub fn enqueue_index_reset(&self) -> SyncResult<()> {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let conn = self.get_conn()?;
         conn.execute(
             r#"INSERT INTO sync_index_queue (queue_key, operation, item_id, updated_at)
@@ -1067,7 +1067,7 @@ impl SyncStore {
     }
 
     pub fn replace_index_queue_with_full_rebuild(&self, item_ids: &[String]) -> SyncResult<()> {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let conn = self.get_conn()?;
         let tx = conn.unchecked_transaction()?;
 
@@ -1589,7 +1589,7 @@ mod tests {
             .defer_event(&fresh, &DeferredReason::MissingItem)
             .expect("defer");
 
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         assert_eq!(
             store
                 .purge_deferred_events_before(now - 1_000)
@@ -1619,7 +1619,7 @@ mod tests {
             .latest_full_resync_at()
             .expect("read")
             .expect("a marker must exist after marking");
-        assert!((Utc::now().timestamp() - stamped).abs() < 60);
+        assert!((OffsetDateTime::now_utc().unix_timestamp() - stamped).abs() < 60);
     }
 
     #[test]
