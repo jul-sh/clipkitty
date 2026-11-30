@@ -5,14 +5,13 @@
         <link>https://jul-sh.github.io/clipkitty/appcast.xml</link>
         <language>en</language>
         <item>
-            <title>1.13.1547</title>
-            <pubDate>Sun, 29 Nov 2026 23:11:45 +0000</pubDate>
             <link>https://jul-sh.github.io/clipkitty/</link>
-            <sparkle:channel>beta</sparkle:channel>
             <sparkle:version>1547</sparkle:version>
             <sparkle:shortVersionString>1.13.1547</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/jul-sh/clipkitty/releases/download/v1.13.1547-beta/ClipKitty.dmg" length="19953680" type="application/octet-stream" sparkle:edSignature="EfZD/hWBPB1bkxkCcXF2Y1czPVRD/P1ZFoU8ZNfbdi/1GsXCv00Fr3xIDnkm4XSUQ3cjeXZucMt588pcIR6GAQ=="/>
+            <enclosure url="https://github.com/jul-sh/clipkitty/releases/download/v1.13.1547/ClipKitty.dmg" length="19953680" type="application/octet-stream" sparkle:edSignature="EfZD/hWBPB1bkxkCcXF2Y1czPVRD/P1ZFoU8ZNfbdi/1GsXCv00Fr3xIDnkm4XSUQ3cjeXZucMt588pcIR6GAQ=="/>
+            <title>1.13.1547</title>
+            <pubDate>Mon, 30 Nov 2026 22:44:08 +0000</pubDate>
         </item>
         <item>
             <title>1.13.1542</title>
@@ -34,16 +33,6 @@
             <pubDate>Sun, 08 Nov 2026 21:15:47 +0000</pubDate>
         </item>
         <item>
-            <title>1.13.1530</title>
-            <pubDate>Wed, 23 Sep 2026 19:28:58 +0000</pubDate>
-            <link>https://jul-sh.github.io/clipkitty/</link>
-            <sparkle:channel>beta</sparkle:channel>
-            <sparkle:version>1530</sparkle:version>
-            <sparkle:shortVersionString>1.13.1530</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/jul-sh/clipkitty/releases/download/v1.13.1530-beta/ClipKitty.dmg" length="19933998" type="application/octet-stream" sparkle:edSignature="UOe2Ae9Rm06k/osiYPpAejRbNVd/9AenKuZJVyYfaG2G4g7q0j4R5otvwxV+Q5Qci4RYo2dz50jPhQy2iGYLBQ=="/>
-        </item>
-        <item>
             <link>https://jul-sh.github.io/clipkitty/</link>
             <sparkle:version>1502</sparkle:version>
             <sparkle:shortVersionString>1.13.1502</sparkle:shortVersionString>
@@ -51,15 +40,6 @@
             <enclosure url="https://github.com/jul-sh/clipkitty/releases/download/v1.13.1502/ClipKitty.dmg" length="19775965" type="application/octet-stream" sparkle:edSignature="64rQSuy7F42pZvmZW9WFy8g9HifLGIkrznB1yWb4Ium1IQrmRj9zf67IF9YThqJisDPStFpGQ/1/knDTSKJLDw=="/>
             <title>1.13.1502</title>
             <pubDate>Thu, 03 Sep 2026 18:43:27 +0000</pubDate>
-        </item>
-        <item>
-            <link>https://jul-sh.github.io/clipkitty/</link>
-            <sparkle:version>1482</sparkle:version>
-            <sparkle:shortVersionString>1.13.1482</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/jul-sh/clipkitty/releases/download/v1.13.1482/ClipKitty.dmg" length="19534458" type="application/octet-stream" sparkle:edSignature="ZfEpymvKzgjvp0Bz8lzBsiIM4PwFZrO76mKQxJ6uRGkEMRKIn+Zz3/8yCQigHD13VpcFnYY8TRCrKruLnUBvBA=="/>
-            <title>1.13.1482</title>
-            <pubDate>Sat, 29 Aug 2026 14:32:17 +0000</pubDate>
         </item>
     </channel>
 </rss>
