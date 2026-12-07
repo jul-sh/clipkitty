@@ -8,7 +8,7 @@ import UIKit
 
 struct BottomControlBar: ViewModifier {
     @Binding var isSearchActive: Bool
-    let searchFocusRequestID: Int
+    @Binding var searchFocusRequestID: Int
     @Binding var presentation: Presentation
     let mode: Mode
 
@@ -24,6 +24,7 @@ struct BottomControlBar: ViewModifier {
     @Environment(HapticsClient.self) private var haptics
     @Environment(iOSSettingsStore.self) private var settings
 
+    @State private var searchInputFocus = FloatingSearchInput.Focus()
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var pasteClipboardTask: Task<Void, Never>?
     @State private var pasteClipboardRequestID: UUID?
@@ -214,6 +215,7 @@ struct BottomControlBar: ViewModifier {
         Button {
             withAnimation(.bouncy) {
                 presentation = .idle
+                searchFocusRequestID += 1
                 isSearchActive = true
             }
         } label: {
@@ -230,7 +232,7 @@ struct BottomControlBar: ViewModifier {
     // MARK: - Search field (expanded)
 
     private var searchField: some View {
-        FloatingSearchField(text: searchTextBinding, focusRequestID: searchFocusRequestID)
+        FloatingSearchField(text: searchTextBinding, focusRequestID: searchFocusRequestID, focus: searchInputFocus)
     }
 
     // MARK: - Filter cluster (morphs between pill and expanded picker)
@@ -388,6 +390,8 @@ struct BottomControlBar: ViewModifier {
 
     private var dismissButton: some View {
         Button {
+            // The glass transition keeps the outgoing field mounted while it collapses.
+            searchInputFocus.field?.dismissKeyboard(for: searchFocusRequestID)
             viewModel.updateSearchText("")
             withAnimation(.bouncy) {
                 isSearchActive = false
@@ -625,12 +629,13 @@ struct BottomControlBar: ViewModifier {
 private struct FloatingSearchField: View {
     @Binding var text: String
     let focusRequestID: Int
+    let focus: FloatingSearchInput.Focus
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
-            FloatingSearchInput(text: $text, focusRequestID: focusRequestID)
+            FloatingSearchInput(text: $text, focusRequestID: focusRequestID, focus: focus)
             if !text.isEmpty {
                 Button {
                     text = ""
@@ -652,6 +657,12 @@ private struct FloatingSearchField: View {
 private struct FloatingSearchInput: UIViewRepresentable {
     @Binding var text: String
     let focusRequestID: Int
+    let focus: Focus
+
+    @MainActor
+    final class Focus {
+        weak var field: SearchTextField?
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(text: $text)
@@ -668,6 +679,7 @@ private struct FloatingSearchInput: UIViewRepresentable {
         field.accessibilityIdentifier = "bottomBar.searchField"
         field.delegate = context.coordinator
         field.addTarget(context.coordinator, action: #selector(Coordinator.editingChanged), for: .editingChanged)
+        focus.field = field
         return field
     }
 
@@ -682,19 +694,24 @@ private struct FloatingSearchInput: UIViewRepresentable {
     final class SearchTextField: UITextField {
         private enum FocusRequest {
             case awaiting(Int)
-            case applied(Int)
+            case handled(Int)
         }
 
         private var focusRequest: FocusRequest?
 
         func requestFocus(_ id: Int) {
             switch focusRequest {
-            case .awaiting(id), .applied(id):
+            case .awaiting(id), .handled(id):
                 return
-            case .awaiting, .applied, nil:
+            case .awaiting, .handled, nil:
                 focusRequest = .awaiting(id)
             }
             focusAfterAttachment()
+        }
+
+        func dismissKeyboard(for id: Int) {
+            focusRequest = .handled(id)
+            resignFirstResponder()
         }
 
         override func didMoveToWindow() {
@@ -709,7 +726,7 @@ private struct FloatingSearchInput: UIViewRepresentable {
                       case .awaiting(id) = self.focusRequest
                 else { return }
                 if self.becomeFirstResponder() {
-                    self.focusRequest = .applied(id)
+                    self.focusRequest = .handled(id)
                 }
             }
         }

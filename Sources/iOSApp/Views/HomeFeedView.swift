@@ -123,7 +123,7 @@ struct HomeFeedView: View {
             }
             .modifier(BottomControlBar(
                 isSearchActive: $isSearchActive,
-                searchFocusRequestID: searchFocusRequestID,
+                searchFocusRequestID: $searchFocusRequestID,
                 presentation: $barPresentation,
                 mode: controlBarMode
             ))

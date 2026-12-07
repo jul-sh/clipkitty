@@ -363,24 +363,24 @@ final class ClipKittyiOSUITests: XCTestCase {
     }
 
     func testDismissSearchReturnsToNormalState() {
-        // Open search
-        let searchButton = app.buttons["Search"]
+        let searchButton = app.buttons["bottomBar.searchButton"]
         XCTAssertTrue(searchButton.waitForExistence(timeout: 5))
         searchButton.tap()
 
-        let searchField = app.textFields["Search"]
+        let searchField = app.textFields["bottomBar.searchField"]
         XCTAssertTrue(searchField.waitForExistence(timeout: 5))
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
 
-        // Dismiss search
-        let closeButton = app.buttons["Close search"]
+        let closeButton = app.buttons["bottomBar.closeSearchButton"]
         XCTAssertTrue(closeButton.waitForExistence(timeout: 3))
         closeButton.tap()
 
-        // Search button should be visible again (not the field)
-        XCTAssertTrue(
-            searchButton.waitForExistence(timeout: 5),
-            "Search button should reappear after dismissing search"
-        )
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(searchButton.waitForExistence(timeout: 5))
+
+        searchButton.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
     }
 
     // MARK: - Add Menu
