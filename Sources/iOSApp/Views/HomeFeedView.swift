@@ -3,22 +3,43 @@ import ClipKittyRust
 import SwiftUI
 import UIKit
 
+/// Presentation state that outlives a foreground database session.
+@MainActor
+@Observable
+final class HomeFeedRestoration {
+    struct Feed {
+        let query: String
+        let filter: BrowserFilterKind
+        var topClipID: String?
+    }
+
+    var showsSettings = false
+    var feed: Feed?
+
+    func updateFeed(query: String, filter: BrowserFilterKind) {
+        guard feed?.query != query || feed?.filter != filter else { return }
+        feed = Feed(query: query, filter: filter)
+    }
+}
+
 struct HomeFeedView: View {
     @Environment(AppContainer.self) private var container
     @Environment(AppState.self) private var appState
     @Environment(BrowserViewModel.self) private var viewModel
     @Environment(HapticsClient.self) private var haptics
     @Environment(iOSSettingsStore.self) private var settings
+    @Environment(HomeFeedRestoration.self) private var restoration
 
     @State private var isSearchActive = false
     @State private var barPresentation: BottomControlBar.Presentation = .idle
     @State private var previewItemId: String?
     @State private var hasAppeared = false
-    @State private var showSettings = false
     @State private var showPermissionFlow = false
     @State private var permissionFlowResumesInDoneState = false
     @State private var searchFocusRequestID = 0
-    @State private var feedLayout: FeedLayout = .singleColumn
+    @State private var feedLayout: FeedLayout?
+    @State private var hasRestoredScroll = false
+    @State private var isFeedAtTop = true
     @State private var selection = FeedSelectionState()
     @State private var deleteConfirmation: DeleteConfirmation?
     @State private var bulkCopyTask: Task<Void, Never>?
@@ -80,6 +101,7 @@ struct HomeFeedView: View {
     }
 
     var body: some View {
+        @Bindable var restoration = restoration
         NavigationStack {
             // Keep navigation and the focused search field mounted while the
             // feed switches between loading, results, and empty states.
@@ -117,7 +139,7 @@ struct HomeFeedView: View {
                     defaultToolbarContent
                 }
             }
-            .sheet(isPresented: $showSettings) {
+            .sheet(isPresented: $restoration.showsSettings) {
                 SettingsScreen()
             }
             .sheet(isPresented: $showPermissionFlow) {
@@ -141,10 +163,14 @@ struct HomeFeedView: View {
                         showPermissionFlow = true
                     }
                 }
-                viewModel.onAppear(
-                    initialSearchQuery: "",
-                    contentRevision: appState.contentRevision
-                )
+                if let feed = restoration.feed {
+                    isSearchActive = !feed.query.isEmpty
+                }
+                appState.restoreVisibleFeedAfterForegroundActivation()
+                restoration.updateFeed(query: viewModel.searchText, filter: viewModel.activeFilterKind)
+            }
+            .onChange(of: viewModel.contentState.request) { _, request in
+                restoration.updateFeed(query: request.text, filter: viewModel.activeFilterKind)
             }
             .onChange(of: selection.isActive) { _, _ in
                 barPresentation = .idle
@@ -246,8 +272,45 @@ struct HomeFeedView: View {
     /// carried the row, not the card. Outside a List each CardView owns its
     /// own interactions.
     private var scrollableFeed: some View {
-        ScrollView {
-            feedRows
+        let rows = filteredRows
+        let chunks: [CardRowChunk] = if case let .packedRows(rowWidth) = feedLayout {
+            CardRowChunk.pack(rows, rowWidth: rowWidth)
+        } else {
+            []
+        }
+        return ScrollViewReader { scrollProxy in
+            ScrollView {
+                feedRows(rows: rows, chunks: chunks)
+            }
+            .task(id: scrollRestorationTarget(rows: rows, chunks: chunks)) {
+                guard let target = scrollRestorationTarget(rows: rows, chunks: chunks) else { return }
+                await Task.yield()
+                guard !Task.isCancelled, !hasRestoredScroll else { return }
+                scrollProxy.scrollTo(target, anchor: .top)
+                hasRestoredScroll = true
+            }
+        }
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.contentInsets.top <= 1
+        } action: { _, atTop in
+            isFeedAtTop = atTop
+            if atTop, hasRestoredScroll {
+                restoration.feed?.topClipID = nil
+            }
+        }
+        .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.05) { visibleIDs in
+            guard !isFeedAtTop, hasRestoredScroll || restoration.feed?.topClipID == nil
+            else { return }
+            let visible = Set(visibleIDs)
+            let clipID = if chunks.isEmpty {
+                rows.first { visible.contains($0.id) }?.id
+            } else {
+                chunks.first { visible.contains($0.id) }?.rows.first?.id
+            }
+            if let clipID {
+                hasRestoredScroll = true
+                restoration.feed?.topClipID = clipID
+            }
         }
         .onPreferenceChange(PendingImagePlaceholderCount.self) { count in
             pendingImagePlaceholders = count
@@ -257,6 +320,20 @@ struct HomeFeedView: View {
             FeedLayout(containerWidth: proxy.size.width)
         } action: { layout in
             feedLayout = layout
+        }
+    }
+
+    private func scrollRestorationTarget(rows: [DisplayRow], chunks: [CardRowChunk]) -> String? {
+        guard !hasRestoredScroll, let topClipID = restoration.feed?.topClipID else { return nil }
+        switch feedLayout {
+        case nil:
+            return nil
+        case .singleColumn:
+            return rows.contains { $0.id == topClipID } ? topClipID : nil
+        case .packedRows:
+            return chunks.first { chunk in
+                chunk.rows.contains { $0.id == topClipID }
+            }?.id
         }
     }
 
@@ -288,28 +365,30 @@ struct HomeFeedView: View {
         }
     }
 
-    private var feedRows: some View {
+    private func feedRows(rows: [DisplayRow], chunks: [CardRowChunk]) -> some View {
         LazyVStack(spacing: Self.feedRowSpacing) {
             if showsPermissionCard {
                 permissionCard
             }
 
-            switch feedLayout {
+            switch feedLayout ?? .singleColumn {
             case .singleColumn:
-                ForEach(filteredRows) { row in
+                ForEach(rows) { row in
                     feedCard(for: row)
+                        .id(row.id)
                         .onAppear {
                             viewModel.loadMatchedExcerptsForItems([row.id])
                         }
                 }
 
-            case let .packedRows(rowWidth):
-                ForEach(CardRowChunk.pack(filteredRows, rowWidth: rowWidth)) { chunk in
+            case .packedRows:
+                ForEach(chunks) { chunk in
                     JustifiedCardRow {
                         ForEach(chunk.rows) { row in
                             feedCard(for: row)
                         }
                     }
+                    .id(chunk.id)
                     .onAppear {
                         viewModel.loadMatchedExcerptsForItems(chunk.rows.map(\.id))
                     }
@@ -318,6 +397,7 @@ struct HomeFeedView: View {
 
             truncationFooter
         }
+        .scrollTargetLayout()
         .safeAreaPadding(.horizontal, Self.feedGutter)
         .padding(.vertical, Self.feedRowSpacing / 2)
     }
@@ -452,7 +532,7 @@ struct HomeFeedView: View {
                 .accessibilityIdentifier("home.selectMenuItem")
 
                 Button {
-                    showSettings = true
+                    restoration.showsSettings = true
                 } label: {
                     Label(String(localized: "Settings"), systemImage: "gearshape")
                 }

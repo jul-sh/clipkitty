@@ -17,6 +17,7 @@ final class ClipKittyiOSSelectionUITests: XCTestCase {
             "-AppleLocale", "en_US",
             "-iOSAutoAddFromClipboard", "NO",
             "-iOSSyncEnabled", "NO",
+            "-iOSGenerateLinkPreviews", "NO",
             "-iOSPermissionHintDismissed", "<true/>",
             "-iOSLastSelectedCategory", "all",
         ]
@@ -99,6 +100,62 @@ final class ClipKittyiOSSelectionUITests: XCTestCase {
             object: nil
         )
         XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 10), .completed)
+    }
+
+    func testReturningFromHomeKeepsSettingsAndFeedPosition() throws {
+        let feed = app.scrollViews.firstMatch
+        let firstClip = try XCTUnwrap(firstFullyVisibleClip(in: feed))
+        for _ in 0 ..< 2 {
+            feed.swipeUp()
+        }
+        let scrolledClip = try XCTUnwrap(firstFullyVisibleClip(in: feed))
+        XCTAssertNotEqual(scrolledClip, firstClip)
+
+        app.buttons["home.overflowMenuButton"].tap()
+        app.buttons["home.settingsMenuItem"].tap()
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+
+        XCUIDevice.shared.press(.home)
+        let backgrounded = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in [.runningBackground, .runningBackgroundSuspended].contains(self.app.state) },
+            object: nil
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [backgrounded], timeout: 10), .completed)
+        // The simulator can keep a debugged process running in the background.
+        // Give the app's asynchronous store drain time to finish before returning.
+        _ = app.wait(for: .runningBackgroundSuspended, timeout: 2)
+        app.activate()
+
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
+        app.buttons["Done"].tap()
+        let restored = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in
+                let clip = feed.buttons[scrolledClip]
+                guard clip.exists else { return false }
+                let clipFrame = clip.frame
+                return !clipFrame.isEmpty
+                    && clipFrame.intersection(self.visibleFeedFrame(feed)).height >= clipFrame.height / 2
+            },
+            object: nil
+        )
+        if XCTWaiter.wait(for: [restored], timeout: 10) != .completed {
+            let clip = feed.buttons[scrolledClip]
+            let clipFrame = clip.exists ? clip.frame : .null
+            XCTFail("Expected a visible clip after resuming. Clip frame \(clipFrame), feed frame \(visibleFeedFrame(feed)).")
+        }
+    }
+
+    private func firstFullyVisibleClip(in feed: XCUIElement) -> String? {
+        let visibleFrame = visibleFeedFrame(feed)
+        return feed.buttons.allElementsBoundByIndex.first { clip in
+            visibleFrame.contains(clip.frame)
+        }?.label
+    }
+
+    private func visibleFeedFrame(_ feed: XCUIElement) -> CGRect {
+        let frame = feed.frame
+        let top = max(frame.minY, app.navigationBars["ClipKitty"].frame.maxY)
+        return CGRect(x: frame.minX, y: top, width: frame.width, height: frame.maxY - top)
     }
 
     private func makeTestDatabaseDirectory() throws -> URL {

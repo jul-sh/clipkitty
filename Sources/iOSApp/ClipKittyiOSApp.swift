@@ -595,6 +595,7 @@ final class AppState {
 
     private let container: AppContainer
     private let imageDescriptionUpdate: ImageDescriptionUpdate
+    private let initialSearchQuery: String
     let viewModel: BrowserViewModel
 
     var toast: ToastState = .hidden
@@ -621,9 +622,12 @@ final class AppState {
 
     init(
         container: AppContainer,
+        initialSearchQuery: String = "",
+        initialFilter: BrowserFilterKind? = nil,
         imageDescriptionUpdate: ImageDescriptionUpdate? = nil
     ) {
         self.container = container
+        self.initialSearchQuery = initialSearchQuery
         self.imageDescriptionUpdate = imageDescriptionUpdate ?? { itemID in
             await container.imageDescriptionUpdater.update(itemId: itemID)
         }
@@ -640,7 +644,7 @@ final class AppState {
 
         viewModel = BrowserViewModel(
             client: container.storeClient,
-            initialFilter: settings.lastSelectedCategory,
+            initialFilter: initialFilter ?? settings.lastSelectedCategory,
             shouldGenerateLinkPreviews: { settings.generateLinkPreviews },
             onSelect: copyItem,
             onCopyOnly: copyItem,
@@ -740,11 +744,15 @@ final class AppState {
         // revision for the next fresh/visible presentation without starting a
         // BrowserViewModel search against the outgoing store.
         guard acceptsSessionWork, isForegroundVisible else { return }
-        viewModel.handlePanelVisibilityChange(true, contentRevision: contentRevision)
+        restoreVisibleFeedAfterForegroundActivation()
     }
 
     func restoreVisibleFeedAfterForegroundActivation() {
-        viewModel.handlePanelVisibilityChange(true, contentRevision: contentRevision)
+        viewModel.handlePanelVisibilityChange(
+            true,
+            initialSearchQuery: initialSearchQuery,
+            contentRevision: contentRevision
+        )
     }
 
     func beginForegroundActivity(runLaunchMaintenance: Bool = false) {
@@ -992,6 +1000,11 @@ final class AppState {
             task.cancel()
             tasks.append(task)
         }
+        #if ENABLE_LINK_PREVIEWS
+            if case let .awaiting(task) = container.storeClient.prepareLinkMetadataForSuspension() {
+                tasks.append(task)
+            }
+        #endif
         // External item-provider loads are the exception to foreground-only
         // work: UIKit intentionally requests their data after a full-screen
         // cross-app drop backgrounds the source. Their own background leases
@@ -1264,6 +1277,7 @@ private final class ClipboardCopyCallbackBox {
 @main
 struct ClipKittyiOSApp: App {
     @State private var launchState: AppLaunchState = .launching
+    @State private var homeFeedState = HomeFeedRestoration()
     @State private var didScheduleLaunchMaintenance = false
     @State private var resumeRetryAttempt = 0
     @Environment(\.scenePhase) private var scenePhase
@@ -1337,6 +1351,7 @@ struct ClipKittyiOSApp: App {
         appState: AppState
     ) -> some View {
         let base = RootView()
+            .environment(homeFeedState)
             .environment(container)
             .environment(appState)
             .environment(appState.viewModel)
@@ -1386,7 +1401,11 @@ struct ClipKittyiOSApp: App {
             }
             return container.shortcutStoreAvailability()
         }
-        let appState = AppState(container: container)
+        let appState = AppState(
+            container: container,
+            initialSearchQuery: homeFeedState.feed?.query ?? "",
+            initialFilter: homeFeedState.feed?.filter
+        )
         return AppSession(
             persistenceClaimID: persistenceClaimID,
             container: container,

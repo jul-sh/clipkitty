@@ -18,6 +18,13 @@ final class iOSBrowserStoreClient: BrowserStoreClient {
     private let repository: ClipboardRepository
     private let previewLoader: PreviewLoader
     private let recordsFeedSnapshot: Bool
+    #if ENABLE_LINK_PREVIEWS
+        private static let maximumConcurrentLinkRequests = 3
+        private static var linkRetryDeadlines: [String: ContinuousClock.Instant] = [:]
+        private let shouldGenerateLinkPreviews: @MainActor () -> Bool
+        private var acceptsLinkRequests = true
+        private var linkRequests: [String: Task<ClipboardItem?, Never>] = [:]
+    #endif
     /// Served in place of the initial feed search while the deferred store is
     /// still opening, then dropped: the first live search replaces it.
     private var warmSnapshot: iOSFeedSnapshot?
@@ -27,10 +34,14 @@ final class iOSBrowserStoreClient: BrowserStoreClient {
     init(
         repository: ClipboardRepository,
         previewLoader: PreviewLoader,
-        feedSnapshotting: iOSFeedSnapshotting = .disabled
+        feedSnapshotting: iOSFeedSnapshotting = .disabled,
+        shouldGenerateLinkPreviews: @escaping @MainActor () -> Bool = { true }
     ) {
         self.repository = repository
         self.previewLoader = previewLoader
+        #if ENABLE_LINK_PREVIEWS
+            self.shouldGenerateLinkPreviews = shouldGenerateLinkPreviews
+        #endif
         switch feedSnapshotting {
         case .disabled:
             recordsFeedSnapshot = false
@@ -85,7 +96,64 @@ final class iOSBrowserStoreClient: BrowserStoreClient {
 
     #if ENABLE_LINK_PREVIEWS
         func fetchLinkMetadata(url: String, itemId: String) async -> ClipboardItem? {
-            await previewLoader.refreshLinkMetadata(url: url, itemId: itemId)
+            while acceptsLinkRequests, shouldGenerateLinkPreviews(), !Task.isCancelled {
+                if let request = linkRequests[itemId] {
+                    return await request.value
+                }
+                if linkRequests.count < Self.maximumConcurrentLinkRequests {
+                    let request = Task {
+                        defer { linkRequests[itemId] = nil }
+                        return await loadMissingLinkMetadata(url: url, itemId: itemId)
+                    }
+                    linkRequests[itemId] = request
+                    return await request.value
+                }
+                // Cards waiting for a slot can disappear while scrolling. Check
+                // cancellation again before they can start a network request.
+                _ = await linkRequests.values.first?.value
+            }
+            return nil
+        }
+
+        private func loadMissingLinkMetadata(url: String, itemId: String) async -> ClipboardItem? {
+            guard let item = await previewLoader.fetchItem(id: itemId),
+                  case let .link(storedURL, state) = item.content,
+                  storedURL == url,
+                  acceptsLinkRequests, shouldGenerateLinkPreviews(), !Task.isCancelled
+            else { return nil }
+
+            switch state {
+            case .loaded:
+                return item
+            case .pending, .failed:
+                let now = ContinuousClock.now
+                if let deadline = Self.linkRetryDeadlines[url], deadline > now { return nil }
+
+                let refreshed = await previewLoader.refreshLinkMetadata(url: url, itemId: itemId)
+                guard !Task.isCancelled else { return nil }
+                if let refreshed, case .link(_, .loaded) = refreshed.content {
+                    return refreshed
+                }
+                // A failed row may predate this version and represent a temporary
+                // error. Retry it, with a cooldown across foreground sessions.
+                Self.linkRetryDeadlines = Self.linkRetryDeadlines.filter { $0.value > now }
+                Self.linkRetryDeadlines[url] = .now + .seconds(300)
+                return refreshed
+            }
+        }
+
+        func prepareLinkMetadataForSuspension() -> AppStateSuspensionWork {
+            acceptsLinkRequests = false
+            let requests = Array(linkRequests.values)
+            guard !requests.isEmpty else { return .quiescent }
+            for request in requests {
+                request.cancel()
+            }
+            return .awaiting(Task {
+                for request in requests {
+                    _ = await request.value
+                }
+            })
         }
     #endif
 

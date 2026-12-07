@@ -242,17 +242,14 @@ final class iOSClipboardServiceBulkCopyTests: XCTestCase {
             probe.driver
         })
         let task = Task { @MainActor in
-            await fetcher.fetchMetadata(
-                for: "https://example.com",
-                itemId: "cancelled-preview"
-            )
+            await fetcher.fetchMetadata(for: "https://example.com")
         }
         await eventually { probe.hasStarted }
 
         task.cancel()
         let result = await task.value
 
-        XCTAssertNil(result)
+        XCTAssertEqual(result, .retryable)
         XCTAssertTrue(probe.wasCancelled)
         probe.complete(LPLinkMetadata())
         XCTAssertEqual(probe.completionAfterCancellationCount, 1)

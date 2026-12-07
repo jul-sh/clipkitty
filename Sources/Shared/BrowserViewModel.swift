@@ -1625,10 +1625,21 @@ public final class BrowserViewModel {
             selectionRequest: PreviewRequest
         ) {
             guard case let .link(url, metadataState) = item.content,
-                  case .pending = metadataState,
                   shouldGenerateLinkPreviews()
             else {
                 return
+            }
+            switch metadataState {
+            case .loaded:
+                return
+            case .failed:
+                #if os(iOS)
+                    break
+                #else
+                    return
+                #endif
+            case .pending:
+                break
             }
 
             metadataTask?.cancel()

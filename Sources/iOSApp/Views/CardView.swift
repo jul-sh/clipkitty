@@ -667,9 +667,8 @@ private struct CardImagePreview: View {
 /// iOS feed used before.
 ///
 /// The feed's `DisplayRow` only carries the URL string, not the link's fetched
-/// `metadataState`, so — like `CardImagePreview` — we fetch the persisted item
-/// (`fetchItem`, which returns the stored `.loaded` payload when previews have
-/// been generated) and upgrade the card in place. We render the loaded title and
+/// `metadataState`, so we read the persisted item and request missing metadata
+/// as each card appears. We render the loaded title and
 /// image data directly with `Text` + `DecodedImageView` instead of embedding the
 /// heavyweight `LPLinkView` per row, which would churn UIKit views while
 /// scrolling. The detail screen keeps the native `LinkPreviewView`.
@@ -682,6 +681,7 @@ private struct CardLinkPreview: View {
 
     @Environment(AppContainer.self) private var container
     @Environment(AppState.self) private var appState
+    @Environment(iOSSettingsStore.self) private var settings
 
     @State private var metadataState: LinkMetadataState = .pending
 
@@ -732,21 +732,28 @@ private struct CardLinkPreview: View {
                 .lineLimit(loadedPayload == nil ? 2 : 1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .task(id: itemId) {
-            // The card already renders host + URL immediately; this fills in the
-            // title/image when the persisted item carries loaded metadata.
-            guard case .pending = metadataState else { return }
+        .task(id: MetadataRequest(itemId: itemId, generatesPreviews: settings.generateLinkPreviews)) {
+            if case .loaded = metadataState { return }
             let requestID = UUID()
             let task = Task { @MainActor in
                 defer { appState.finishForegroundTask(id: requestID) }
                 guard !Task.isCancelled else { return }
                 ImageLoadActivity.shared.begin()
-                defer { ImageLoadActivity.shared.end() }
-                guard let item = await container.storeClient.fetchItem(id: itemId) else { return }
-                guard !Task.isCancelled else { return }
-                if case let .link(_, state) = item.content {
-                    metadataState = state
-                }
+                let item = await container.storeClient.fetchItem(id: itemId)
+                ImageLoadActivity.shared.end()
+                guard !Task.isCancelled, let item, case let .link(storedURL, state) = item.content else { return }
+                metadataState = state
+                #if ENABLE_LINK_PREVIEWS
+                    switch state {
+                    case .loaded:
+                        break
+                    case .pending, .failed:
+                        guard let updated = await container.storeClient.fetchLinkMetadata(url: storedURL, itemId: itemId),
+                              !Task.isCancelled, case let .link(_, updatedState) = updated.content
+                        else { return }
+                        metadataState = updatedState
+                    }
+                #endif
             }
             guard appState.registerForegroundTask(id: requestID, task: task) else { return }
             await withTaskCancellationHandler {
@@ -755,6 +762,11 @@ private struct CardLinkPreview: View {
                 task.cancel()
             }
         }
+    }
+
+    private struct MetadataRequest: Equatable {
+        let itemId: String
+        let generatesPreviews: Bool
     }
 
     @ViewBuilder

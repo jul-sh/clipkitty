@@ -37,6 +37,12 @@ import Foundation
         let cancel: @Sendable () -> Void
     }
 
+    enum LinkMetadataFetchResult: Equatable {
+        case loaded(LinkMetadataPayload)
+        case unavailable
+        case retryable
+    }
+
     private final class LiveLinkMetadataFetchSession: @unchecked Sendable {
         private let provider: LPMetadataProvider
 
@@ -786,8 +792,8 @@ import Foundation
 
         /// Fetch metadata for a URL. The request stays structurally owned by its
         /// caller so terminal session cancellation reaches LPMetadataProvider.
-        public func fetchMetadata(for url: String, itemId _: String) async -> LinkMetadataPayload? {
-            guard let urlObj = URL(string: url) else { return nil }
+        func fetchMetadata(for url: String) async -> LinkMetadataFetchResult {
+            guard let urlObj = URL(string: url) else { return .unavailable }
 
             // SSRF guard: refuse to fetch previews for URLs that resolve, at the
             // literal/hostname layer, to private, loopback, link-local, or
@@ -795,7 +801,7 @@ import Foundation
             // so DNS-rebinding / resolved-IP SSRF (a hostname that resolves to an
             // internal address at fetch time) remains a residual limitation; this
             // blocks the obvious literal-IP and .local/localhost cases only.
-            guard LinkMetadataHostGuard.isFetchable(urlObj) else { return nil }
+            guard LinkMetadataHostGuard.isFetchable(urlObj) else { return .unavailable }
 
             let driver = driverFactory()
             do {
@@ -808,16 +814,18 @@ import Foundation
                     driver.cancel()
                 }
                 let result = await Self.convert(metadata)
-                guard !Task.isCancelled else { return nil }
-                return result
+                guard !Task.isCancelled else { return .retryable }
+                if let result { return .loaded(result) }
+                return .unavailable
             } catch {
-                return nil
+                return .retryable
             }
         }
 
         private static func convert(_ metadata: LPLinkMetadata) async -> LinkMetadataPayload? {
             let title = metadata.title.flatMap { title in
-                title.utf8.count <= maximumTitleByteCount ? title : nil
+                title.utf8.count <= maximumTitleByteCount && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? title : nil
             }
 
             // LPMetadataProvider doesn't directly expose og:description

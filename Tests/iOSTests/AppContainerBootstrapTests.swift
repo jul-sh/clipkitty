@@ -1,5 +1,7 @@
+@testable import ClipKittyContentServices
 @testable import ClipKittyiOS
 import ClipKittyRust
+import LinkPresentation
 import UIKit
 import XCTest
 
@@ -701,6 +703,64 @@ final class AppContainerBootstrapTests: TemporaryDirectoryTestCase {
         guard case .success = saved else {
             return XCTFail("Assembled container should be able to write to the store")
         }
+    }
+
+    @MainActor
+    func testLinkMetadataCanRecoverAnOlderFailedShare() async throws {
+        let session = try AppContainer.openStore(databasePath: databasePath("legacy-link.db")).get()
+        let container = AppContainer.assemble(storeSession: session)
+        let url = "https://example.com/older-shared-link"
+        let saved = await container.repository.saveText(text: url, sourceApp: "Share Sheet", sourceAppBundleId: nil)
+        let id = try saved.get()
+        let failed = await container.repository.updateLinkMetadata(itemId: id, title: "", description: nil, imageData: nil)
+        try failed.get()
+
+        let fetcher = LinkMetadataFetcher(driverFactory: {
+            LinkMetadataFetchDriver(fetch: { requestedURL in
+                XCTAssertEqual(requestedURL.absoluteString, url)
+                let metadata = LPLinkMetadata()
+                metadata.title = "Shared clip title"
+                return metadata
+            }, cancel: {})
+        })
+        let client = iOSBrowserStoreClient(
+            repository: container.repository,
+            previewLoader: PreviewLoader(repository: container.repository, linkMetadataFetcher: fetcher)
+        )
+
+        let refreshed = await client.fetchLinkMetadata(url: url, itemId: id)
+        let expected = ClipboardContent.link(url: url, metadataState: .loaded(
+            payload: .titleOnly(title: "Shared clip title", description: nil)
+        ))
+        XCTAssertEqual(refreshed?.content, expected)
+        let persisted = await container.repository.fetchItem(id: id)
+        XCTAssertEqual(persisted?.content, expected)
+    }
+
+    @MainActor
+    func testTemporaryLinkMetadataErrorLeavesLinkPending() async throws {
+        let session = try AppContainer.openStore(databasePath: databasePath("timed-out-link.db")).get()
+        let container = AppContainer.assemble(storeSession: session)
+        let url = "https://example.com/\(UUID())"
+        let saved = await container.repository.saveText(text: url, sourceApp: "Share Sheet", sourceAppBundleId: nil)
+        let id = try saved.get()
+        var fetchCount = 0
+        let fetcher = LinkMetadataFetcher(driverFactory: {
+            LinkMetadataFetchDriver(fetch: { _ in
+                fetchCount += 1
+                throw URLError(.timedOut)
+            }, cancel: {})
+        })
+        let client = iOSBrowserStoreClient(
+            repository: container.repository,
+            previewLoader: PreviewLoader(repository: container.repository, linkMetadataFetcher: fetcher)
+        )
+
+        _ = await client.fetchLinkMetadata(url: url, itemId: id)
+        _ = await client.fetchLinkMetadata(url: url, itemId: id)
+        let persisted = await container.repository.fetchItem(id: id)
+        XCTAssertEqual(persisted?.content, .link(url: url, metadataState: .pending))
+        XCTAssertEqual(fetchCount, 1)
     }
 
     @MainActor

@@ -154,12 +154,13 @@ final class AppContainer {
         let repository = ClipboardRepository(deferredStore: storeHandle)
         let previewLoader = PreviewLoader(repository: repository)
         let imageDescriptionUpdater = ImageDescriptionUpdater(repository: repository)
+        let settings = iOSSettingsStore()
         let storeClient = iOSBrowserStoreClient(
             repository: repository,
             previewLoader: previewLoader,
-            feedSnapshotting: feedSnapshotting
+            feedSnapshotting: feedSnapshotting,
+            shouldGenerateLinkPreviews: { settings.generateLinkPreviews }
         )
-        let settings = iOSSettingsStore()
         let clipboardService = iOSClipboardService(settings: settings)
         let haptics = HapticsClient()
 
