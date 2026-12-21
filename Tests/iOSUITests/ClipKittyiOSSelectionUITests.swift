@@ -102,6 +102,55 @@ final class ClipKittyiOSSelectionUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 10), .completed)
     }
 
+    private func returnFromHomeScreen() {
+        XCUIDevice.shared.press(.home)
+        let backgrounded = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in [.runningBackground, .runningBackgroundSuspended].contains(self.app.state) },
+            object: nil
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [backgrounded], timeout: 10), .completed)
+        // The simulator can keep a debugged process running in the background.
+        // Give the app's asynchronous store drain time to finish before returning.
+        _ = app.wait(for: .runningBackgroundSuspended, timeout: 2)
+        app.activate()
+    }
+
+    func testReturningFromHomeKeepsNewTextDraft() {
+        let editor = app.textViews.firstMatch
+        func openComposer() {
+            app.buttons["Add new item"].tap()
+            let writeText = app.buttons["Write Text"]
+            XCTAssertTrue(writeText.waitForExistence(timeout: 5))
+            writeText.tap()
+            XCTAssertTrue(editor.waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["Save"].isEnabled)
+        }
+
+        openComposer()
+        let draft = "84623759\n56390186"
+        editor.tap()
+        editor.typeText(draft)
+        XCTAssertEqual(editor.value as? String, draft)
+
+        returnFromHomeScreen()
+
+        XCTAssertTrue(app.navigationBars["New Text"].waitForExistence(timeout: 10))
+        XCTAssertEqual(editor.value as? String, draft)
+        app.buttons["Save"].tap()
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 5))
+        let savedCard = app.scrollViews.firstMatch.buttons.matching(
+            NSPredicate(format: "label CONTAINS %@", "84623759")
+        ).firstMatch
+        XCTAssertTrue(savedCard.waitForExistence(timeout: 5))
+
+        openComposer()
+        editor.tap()
+        editor.typeText("123")
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 5))
+        openComposer()
+    }
+
     func testReturningFromHomeKeepsSettingsAndFeedPosition() throws {
         let feed = app.scrollViews.firstMatch
         let firstClip = try XCTUnwrap(firstFullyVisibleClip(in: feed))
@@ -115,16 +164,7 @@ final class ClipKittyiOSSelectionUITests: XCTestCase {
         app.buttons["home.settingsMenuItem"].tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
 
-        XCUIDevice.shared.press(.home)
-        let backgrounded = XCTNSPredicateExpectation(
-            predicate: NSPredicate { _, _ in [.runningBackground, .runningBackgroundSuspended].contains(self.app.state) },
-            object: nil
-        )
-        XCTAssertEqual(XCTWaiter.wait(for: [backgrounded], timeout: 10), .completed)
-        // The simulator can keep a debugged process running in the background.
-        // Give the app's asynchronous store drain time to finish before returning.
-        _ = app.wait(for: .runningBackgroundSuspended, timeout: 2)
-        app.activate()
+        returnFromHomeScreen()
 
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
         app.buttons["Done"].tap()

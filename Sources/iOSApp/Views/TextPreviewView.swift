@@ -26,24 +26,8 @@ struct TextPreviewView: UIViewRepresentable {
     var onTextChange: ((String) -> Void)?
     var onEditingStateChange: ((Bool) -> Void)?
 
-    /// PostScript name of the preview font for the active typeface + spacing
-    /// preference (monospace vs proportional), matching the macOS preview pane.
-    private var previewFontName: String {
-        switch previewStyle {
-        case .coding:
-            return FontManager.monoName(for: fontPreference)
-        case .proportional:
-            return FontManager.sansSerifName(for: fontPreference)
-        }
-    }
-
-    /// The UIFont for the active preview preferences, falling back to the system
-    /// monospaced font when the custom face is unavailable. Scaled for Dynamic
-    /// Type; the text view re-applies the scale itself when the size changes.
     private var previewFont: UIFont {
-        let base = UIFont(name: previewFontName, size: 16)
-            ?? UIFont.monospacedSystemFont(ofSize: 16, weight: .regular)
-        return DynamicTypeScaling.scaledFont(base)
+        AppFont.previewUIFont(typeface: fontPreference, style: previewStyle, size: 16)
     }
 
     func makeUIView(context: Context) -> UITextView {
@@ -113,9 +97,11 @@ struct TextPreviewView: UIViewRepresentable {
         let highlightsChanged = coordinator.lastHighlights != highlights
         // The font picker can change the preview typeface/spacing while a preview
         // is open; re-apply the font live, mirroring the macOS preview pane.
-        let fontChanged = coordinator.lastFontName != previewFontName
+        let font = previewFont
+        let fontChanged = coordinator.lastFont != font
 
         guard itemChanged || textChanged || highlightsChanged || fontChanged else { return }
+        coordinator.lastFont = font
 
         // Clear previous highlights
         if let tlm = textView.textLayoutManager, !coordinator.currentMatchRanges.isEmpty {
@@ -123,8 +109,6 @@ struct TextPreviewView: UIViewRepresentable {
         }
 
         if textChanged {
-            let font = previewFont
-            coordinator.lastFontName = previewFontName
             let paragraphStyle = NSMutableParagraphStyle()
             paragraphStyle.lineBreakMode = .byWordWrapping
             let attributed = NSAttributedString(string: text, attributes: [
@@ -142,8 +126,6 @@ struct TextPreviewView: UIViewRepresentable {
             // Font-only change (e.g. the typeface picker) with the text and item
             // unchanged: restyle the existing content in place so we never clobber
             // an in-progress edit or move the caret. Highlights are re-applied below.
-            let font = previewFont
-            coordinator.lastFontName = previewFontName
             let selectedRange = textView.selectedRange
             let fullRange = NSRange(location: 0, length: (textView.text as NSString).length)
             textView.textStorage.addAttribute(.font, value: font, range: fullRange)
@@ -261,7 +243,7 @@ struct TextPreviewView: UIViewRepresentable {
         var lastHighlights: [Utf16HighlightRange] = []
         var currentMatchRanges: [MatchRange] = []
         var currentItemId: String = ""
-        var lastFontName: String = ""
+        var lastFont: UIFont?
         var lastFindRequest: UUID?
         var isEditing = false
         var onTextChange: ((String) -> Void)?

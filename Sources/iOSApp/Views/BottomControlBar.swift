@@ -23,6 +23,7 @@ struct BottomControlBar: ViewModifier {
     @Environment(BrowserViewModel.self) private var viewModel
     @Environment(HapticsClient.self) private var haptics
     @Environment(iOSSettingsStore.self) private var settings
+    @Environment(HomeFeedRestoration.self) private var restoration
 
     @State private var searchInputFocus = FloatingSearchInput.Focus()
     @State private var selectedPhoto: PhotosPickerItem?
@@ -35,7 +36,6 @@ struct BottomControlBar: ViewModifier {
         case idle
         case addMenu
         case filterMenu
-        case composingText
         case importingPhoto
     }
 
@@ -64,7 +64,7 @@ struct BottomControlBar: ViewModifier {
                 .onChange(of: placement) { _, _ in
                     switch presentation {
                     case .addMenu, .filterMenu: presentation = .idle
-                    case .idle, .composingText, .importingPhoto: break
+                    case .idle, .importingPhoto: break
                     }
                 }
         }
@@ -83,19 +83,6 @@ struct BottomControlBar: ViewModifier {
             selection: $selectedPhoto,
             matching: .images
         )
-        .sheet(isPresented: Binding(
-            get: {
-                if case .composingText = presentation { return true }
-                return false
-            },
-            set: { presented in
-                if !presented, case .composingText = presentation {
-                    presentation = .idle
-                }
-            }
-        )) {
-            TextComposerView()
-        }
         .onChange(of: selectedPhoto) { _, newItem in
             guard let newItem else { return }
             startImportPhoto(from: newItem)
@@ -195,7 +182,7 @@ struct BottomControlBar: ViewModifier {
                 Button { presentation = .importingPhoto } label: {
                     Label(String(localized: "Add Photo"), systemImage: "photo.badge.plus")
                 }
-                Button { presentation = .composingText } label: {
+                Button(action: composeText) {
                     Label(String(localized: "Write Text"), systemImage: "square.and.pencil")
                 }
                 if !settings.autoAddFromClipboard {
@@ -273,7 +260,7 @@ struct BottomControlBar: ViewModifier {
                     }
                 }
                 .glassEffectID("filter", in: barNamespace)
-            case .idle, .addMenu, .composingText, .importingPhoto:
+            case .idle, .addMenu, .importingPhoto:
                 Button {
                     withAnimation(.bouncy) {
                         presentation = .filterMenu
@@ -302,6 +289,11 @@ struct BottomControlBar: ViewModifier {
 
     // MARK: - Add cluster (expandable glass buttons)
 
+    private func composeText() {
+        withAnimation(.bouncy) { presentation = .idle }
+        restoration.sheet = .composingText(TextDraft())
+    }
+
     private var addCluster: some View {
         VStack(spacing: 12) {
             switch presentation {
@@ -319,9 +311,7 @@ struct BottomControlBar: ViewModifier {
                 .glassEffectID("add_photo", in: barNamespace)
                 .accessibilityLabel(String(localized: "Add Photo"))
 
-                Button {
-                    withAnimation(.bouncy) { presentation = .composingText }
-                } label: {
+                Button(action: composeText) {
                     Image(systemName: "square.and.pencil")
                         .font(.body.weight(.medium))
                         .frame(width: 52, height: 52)
@@ -350,7 +340,7 @@ struct BottomControlBar: ViewModifier {
                     .glassEffectID("add_paste", in: barNamespace)
                     .accessibilityLabel(String(localized: "Add from Clipboard"))
                 }
-            case .idle, .filterMenu, .composingText, .importingPhoto:
+            case .idle, .filterMenu, .importingPhoto:
                 EmptyView()
             }
 
@@ -359,7 +349,7 @@ struct BottomControlBar: ViewModifier {
                     switch presentation {
                     case .addMenu:
                         presentation = .idle
-                    case .idle, .filterMenu, .composingText, .importingPhoto:
+                    case .idle, .filterMenu, .importingPhoto:
                         presentation = .addMenu
                     }
                 }
@@ -367,7 +357,7 @@ struct BottomControlBar: ViewModifier {
                 switch presentation {
                 case .addMenu:
                     addButtonImage(systemName: "xmark")
-                case .idle, .filterMenu, .composingText, .importingPhoto:
+                case .idle, .filterMenu, .importingPhoto:
                     addButtonImage(systemName: "plus")
                 }
             }

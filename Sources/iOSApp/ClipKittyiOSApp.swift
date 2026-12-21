@@ -549,6 +549,13 @@ enum AppResumeRetryPolicy {
 enum AppSuspendedState {
     case resting
     case waitingForSupersededResume(openTask: Task<Void, Never>)
+    case waitingForRetry(resumeID: UUID)
+}
+
+enum AppResumeAction: Equatable {
+    case wait
+    case open
+    case joinThenOpen(Task<Void, Never>)
 }
 
 enum AppResumeCallbackDisposition {
@@ -557,14 +564,31 @@ enum AppResumeCallbackDisposition {
 }
 
 enum AppLaunchState {
-    case launching
     case ready(AppSession)
     case suspending(AppSuspensionContext)
     /// Database released. No store-bearing session survives in this state.
     case suspended(AppSuspendedState)
-    /// Re-bootstrapping after a foreground activation.
+    /// Opening the store at launch or after a foreground activation.
     case resuming(AppResumeContext)
     case failed(String)
+
+    /// Activation and the end of a terminal drain can arrive in either order.
+    /// A visible scene needs an open as soon as both conditions are met.
+    func resumeAction(in phase: ScenePhase) -> AppResumeAction {
+        switch phase {
+        case .background: return .wait
+        case .active, .inactive: break
+        @unknown default: return .wait
+        }
+        switch self {
+        case .suspended(.resting):
+            return .open
+        case let .suspended(.waitingForSupersededResume(openTask)):
+            return .joinThenOpen(openTask)
+        case .suspended(.waitingForRetry), .suspending, .ready, .resuming, .failed:
+            return .wait
+        }
+    }
 
     func resumeCallbackDisposition(for resumeID: UUID) -> AppResumeCallbackDisposition {
         guard case let .resuming(context) = self, context.id == resumeID else {
@@ -577,9 +601,8 @@ enum AppLaunchState {
 /// What the window actually renders, derived from ``AppLaunchState``. A
 /// resuming session presents warm — rendering the persisted last feed while
 /// its store opens — and keeps its view-tree identity through store
-/// attachment. The outgoing session remains visible only while its terminal
-/// drain runs; the spinner survives solely for the transitional
-/// launching/suspended frames.
+/// attachment. The outgoing session remains visible during its terminal
+/// drain. The spinner appears only while there is no session to display.
 private enum LaunchPresentation {
     case spinner
     case session(AppSession)
@@ -1276,7 +1299,7 @@ private final class ClipboardCopyCallbackBox {
 
 @main
 struct ClipKittyiOSApp: App {
-    @State private var launchState: AppLaunchState = .launching
+    @State private var launchState: AppLaunchState = .suspended(.resting)
     @State private var homeFeedState = HomeFeedRestoration()
     @State private var didScheduleLaunchMaintenance = false
     @State private var resumeRetryAttempt = 0
@@ -1306,6 +1329,13 @@ struct ClipKittyiOSApp: App {
                 .onChange(of: scenePhase) { _, newPhase in
                     handleScenePhaseChange(newPhase)
                 }
+                .onChange(of: launchState.resumeAction(in: scenePhase), initial: true) { _, action in
+                    switch action {
+                    case .wait: break
+                    case .open: beginResume()
+                    case let .joinThenOpen(task): beginResume(after: task)
+                    }
+                }
         }
     }
 
@@ -1314,9 +1344,6 @@ struct ClipKittyiOSApp: App {
         switch presentation {
         case .spinner:
             ProgressView("Loading ClipKitty...")
-                .onAppear {
-                    if case .launching = launchState { performBootstrap() }
-                }
 
         case let .session(session):
             rootView(container: session.container, appState: session.appState)
@@ -1330,8 +1357,6 @@ struct ClipKittyiOSApp: App {
 
     private var presentation: LaunchPresentation {
         switch launchState {
-        case .launching:
-            return .spinner
         case let .ready(session):
             return .session(session)
         case let .suspending(context):
@@ -1376,13 +1401,6 @@ struct ClipKittyiOSApp: App {
         #else
             nil
         #endif
-    }
-
-    private func performBootstrap() {
-        // Cold launch uses the same protected, off-main open as foreground
-        // resume. A background transition can therefore seal bootstrap even
-        // while path inspection or index construction is still in flight.
-        beginResume()
     }
 
     /// Wires the service graph around a warm container whose store is still
@@ -1447,7 +1465,7 @@ struct ClipKittyiOSApp: App {
     /// runs. A superseded open is joined first so two stores never contend
     /// for the same index path.
     private func beginResume(after supersededOpen: Task<Void, Never>? = nil) {
-        guard scenePhase != .background else { return }
+        guard case .suspended = launchState, scenePhase != .background else { return }
         let resumeID = UUID()
         let customPath = databasePathOverride
         let session = makeWarmSession(persistenceClaimID: resumeID)
@@ -1523,7 +1541,7 @@ struct ClipKittyiOSApp: App {
                 if case let .current(context) = launchState.resumeCallbackDisposition(for: resumeID) {
                     retireWarmSession(context.session)
                 }
-                transitionToRestingAndScheduleResumeRetry(resumeID: resumeID)
+                scheduleResumeRetry(resumeID: resumeID)
             }
         }
 
@@ -1554,14 +1572,13 @@ struct ClipKittyiOSApp: App {
                     // The environment can observe background before its
                     // onChange callback runs. `.inactive` remains visible in
                     // Slide Over and still owns foreground store authority.
-                    retireWarmSession(context.session)
+                    prepareForSuspension()
                     await Task.detached(priority: .utility) {
                         gate.expireAndDrain()
                     }.value
                     #if ENABLE_ICLOUD_SYNC
                         iOSBackgroundSyncRunner.shared.releaseForegroundStore(resumeID)
                     #endif
-                    launchState = .suspended(.resting)
                     return
                 }
                 switch gate.transfer() {
@@ -1585,7 +1602,7 @@ struct ClipKittyiOSApp: App {
                     #if ENABLE_ICLOUD_SYNC
                         iOSBackgroundSyncRunner.shared.releaseForegroundStore(resumeID)
                     #endif
-                    transitionToRestingAndScheduleResumeRetry(resumeID: resumeID)
+                    scheduleResumeRetry(resumeID: resumeID)
                 }
             case .superseded:
                 // Backgrounded or replaced mid-open: the warm session was
@@ -1619,19 +1636,17 @@ struct ClipKittyiOSApp: App {
     private func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .active:
-            handleForegroundActivation()
+            if case let .ready(session) = launchState {
+                resumeReadySession(session)
+            }
         case .inactive:
             // iPad Slide Over can remain `.inactive` while the adjacent app
             // owns input. The session, pasteboard monitor, and visible-feed
             // refreshes therefore stay live until an actual `.background`.
-            switch launchState {
-            case .launching, .suspended:
-                handleForegroundActivation()
-            case .ready, .suspending, .resuming, .failed:
-                break
-            }
             #if ENABLE_ICLOUD_SYNC
                 syncCoordinator?.handleScenePhaseChange(.inactive)
+            #else
+                break
             #endif
         case .background:
             resumeRetryAttempt = 0
@@ -1641,13 +1656,10 @@ struct ClipKittyiOSApp: App {
         }
     }
 
-    private func transitionToRestingAndScheduleResumeRetry(resumeID: UUID) {
+    private func scheduleResumeRetry(resumeID: UUID) {
         guard case .current = launchState.resumeCallbackDisposition(for: resumeID) else {
             return
         }
-        launchState = .suspended(.resting)
-
-        guard scenePhase != .background else { return }
         guard let delay = AppResumeRetryPolicy.delay(forAttempt: resumeRetryAttempt) else {
             launchState = .failed(
                 String(localized: "ClipKitty couldn't reopen its database. Please relaunch the app.")
@@ -1655,37 +1667,12 @@ struct ClipKittyiOSApp: App {
             return
         }
         resumeRetryAttempt += 1
+        launchState = .suspended(.waitingForRetry(resumeID: resumeID))
 
         Task { @MainActor in
             try? await Task.sleep(for: delay)
-            guard scenePhase != .background,
-                  case .suspended(.resting) = launchState
-            else {
-                return
-            }
-            beginResume()
-        }
-    }
-
-    private func handleForegroundActivation() {
-        switch launchState {
-        case .launching:
-            beginResume()
-        case let .suspended(suspended):
-            switch suspended {
-            case .resting:
-                beginResume()
-            case let .waitingForSupersededResume(openTask):
-                beginResume(after: openTask)
-            }
-        case let .ready(session):
-            resumeReadySession(session)
-        case .suspending:
-            // Terminal teardown cannot be cancelled or reused. Its completion
-            // observes the active scene and starts a fresh resume.
-            break
-        case .resuming, .failed:
-            break
+            guard case .suspended(.waitingForRetry(resumeID)) = launchState else { return }
+            launchState = .suspended(.resting)
         }
     }
 
@@ -1700,7 +1687,7 @@ struct ClipKittyiOSApp: App {
     private func prepareForSuspension() {
         guard case let .ready(session) = launchState else {
             switch launchState {
-            case .launching:
+            case .suspended(.waitingForRetry):
                 launchState = .suspended(.resting)
             case let .resuming(context):
                 // Seal synchronously so no store can transfer after foreground
@@ -1713,7 +1700,7 @@ struct ClipKittyiOSApp: App {
                 launchState = .suspended(.waitingForSupersededResume(
                     openTask: context.openTask
                 ))
-            case .ready, .suspending, .suspended, .failed:
+            case .ready, .suspending, .suspended(.resting), .suspended(.waitingForSupersededResume), .failed:
                 break
             }
             return
@@ -1822,17 +1809,9 @@ struct ClipKittyiOSApp: App {
             )
         #endif
 
-        let shouldResume = scenePhase != .background
+        // The view observes this transition together with the current scene
+        // phase. The task that started the drain captured the background phase.
         launchState = .suspended(.resting)
-        if shouldResume {
-            // Return first so this function releases its final AppSession
-            // reference before a new store opens on the same path.
-            Task { @MainActor in
-                await Task.yield()
-                guard scenePhase != .background else { return }
-                handleForegroundActivation()
-            }
-        }
     }
 
     private func bootstrapFailureView(message: String) -> some View {
@@ -1862,7 +1841,5 @@ struct ClipKittyiOSApp: App {
         guard case .failed = launchState else { return }
         resumeRetryAttempt = 0
         launchState = .suspended(.resting)
-        guard scenePhase != .background else { return }
-        handleForegroundActivation()
     }
 }

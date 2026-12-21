@@ -13,8 +13,30 @@ final class HomeFeedRestoration {
         var topClipID: String?
     }
 
-    var showsSettings = false
+    enum Sheet: Identifiable {
+        case settings
+        case composingText(TextDraft)
+
+        enum ID: Hashable {
+            case settings
+            case composingText(ObjectIdentifier)
+        }
+
+        var id: ID {
+            switch self {
+            case .settings: .settings
+            case let .composingText(draft): .composingText(ObjectIdentifier(draft))
+            }
+        }
+    }
+
+    var sheet: Sheet?
     var feed: Feed?
+
+    func dismissComposer(_ draft: TextDraft) {
+        guard case let .composingText(current) = sheet, current === draft else { return }
+        sheet = nil
+    }
 
     func updateFeed(query: String, filter: BrowserFilterKind) {
         guard feed?.query != query || feed?.filter != filter else { return }
@@ -117,7 +139,7 @@ struct HomeFeedView: View {
                         .onTapGesture {
                             withAnimation(.bouncy) { barPresentation = .idle }
                         }
-                case .idle, .composingText, .importingPhoto:
+                case .idle, .importingPhoto:
                     EmptyView()
                 }
             }
@@ -139,8 +161,13 @@ struct HomeFeedView: View {
                     defaultToolbarContent
                 }
             }
-            .sheet(isPresented: $restoration.showsSettings) {
-                SettingsScreen()
+            .sheet(item: $restoration.sheet) { sheet in
+                switch sheet {
+                case .settings:
+                    SettingsScreen()
+                case let .composingText(draft):
+                    TextComposerView(draft: draft)
+                }
             }
             .sheet(isPresented: $showPermissionFlow) {
                 SaveAutomaticallySheet(resumeInDoneState: permissionFlowResumesInDoneState)
@@ -532,7 +559,7 @@ struct HomeFeedView: View {
                 .accessibilityIdentifier("home.selectMenuItem")
 
                 Button {
-                    restoration.showsSettings = true
+                    restoration.sheet = .settings
                 } label: {
                     Label(String(localized: "Settings"), systemImage: "gearshape")
                 }

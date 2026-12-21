@@ -1,25 +1,38 @@
 import ClipKittyStore
 import SwiftUI
 
+/// Only the draft survives a foreground session. Saves belong to the
+/// session that owns the store and are cancelled when it suspends.
+@MainActor
+@Observable
+final class TextDraft {
+    var text = ""
+}
+
 struct TextComposerView: View {
     @Environment(AppContainer.self) private var container
     @Environment(AppState.self) private var appState
     @Environment(HapticsClient.self) private var haptics
     @Environment(iOSSettingsStore.self) private var settings
     @Environment(\.dockedKeyboardInset) private var dockedKeyboardInset
-    @Environment(\.dismiss) private var dismiss
+    @Environment(HomeFeedRestoration.self) private var restoration
 
-    @State private var text: String = ""
-    @State private var saveTask: Task<Void, Never>?
-    @State private var saveRequestID: UUID?
+    @Bindable var draft: TextDraft
+    @State private var save: SaveRequest?
+
+    private struct SaveRequest {
+        let id: UUID
+        let task: Task<Void, Never>
+    }
 
     private var canSave: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
         NavigationStack {
-            TextEditor(text: $text)
+            TextEditor(text: $draft.text)
+                .disabled(save != nil)
                 .autocorrectionDisabled(!settings.autocorrectNotes)
                 .font(.body)
                 .padding()
@@ -29,14 +42,14 @@ struct TextComposerView: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button(String(localized: "Cancel")) {
-                            dismiss()
+                            restoration.dismissComposer(draft)
                         }
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button(String(localized: "Save")) {
                             startSavingText()
                         }
-                        .disabled(!canSave || saveRequestID != nil)
+                        .disabled(!canSave || save != nil)
                     }
                 }
         }
@@ -49,16 +62,15 @@ struct TextComposerView: View {
     }
 
     private func startSavingText() {
-        guard saveRequestID == nil else { return }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard save == nil else { return }
+        let trimmed = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
         let requestID = UUID()
-        saveRequestID = requestID
         let task = Task { @MainActor in
             await saveText(trimmed, requestID: requestID)
         }
-        saveTask = task
+        save = SaveRequest(id: requestID, task: task)
         guard appState.registerForegroundTask(id: requestID, task: task) else {
             cancelSavingText()
             return
@@ -76,6 +88,9 @@ struct TextComposerView: View {
         )
         if case .success = result {
             appState.refreshFeed()
+            // The store can commit just as suspension cancels the task.
+            // Retire the saved draft even if the old UI can no longer respond.
+            restoration.dismissComposer(draft)
         }
         guard isCurrentSaveRequest(requestID) else { return }
 
@@ -83,7 +98,6 @@ struct TextComposerView: View {
         case .success:
             haptics.fire(.success)
             appState.showToast(.addSucceeded)
-            dismiss()
         case let .failure(error):
             haptics.fire(.destructive)
             appState.showToast(.addFailed(error.localizedDescription))
@@ -91,19 +105,17 @@ struct TextComposerView: View {
     }
 
     private func isCurrentSaveRequest(_ requestID: UUID) -> Bool {
-        !Task.isCancelled && saveRequestID == requestID
+        !Task.isCancelled && save?.id == requestID
     }
 
     private func cancelSavingText() {
-        saveRequestID = nil
-        saveTask?.cancel()
-        saveTask = nil
+        save?.task.cancel()
+        save = nil
     }
 
     private func finishSavingText(requestID: UUID) {
         appState.finishForegroundTask(id: requestID)
-        guard saveRequestID == requestID else { return }
-        saveRequestID = nil
-        saveTask = nil
+        guard save?.id == requestID else { return }
+        save = nil
     }
 }

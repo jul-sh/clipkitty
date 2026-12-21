@@ -763,7 +763,39 @@ final class AppContainerBootstrapTests: TemporaryDirectoryTestCase {
         XCTAssertEqual(fetchCount, 1)
     }
 
-    @MainActor
+    func testReturningBeforeSuspensionFinishesReopensOnceTheStoreDrains() {
+        let container = AppContainer.assembleWarm(feedSnapshotting: .disabled)
+        defer { container.revokeStore() }
+        let session = AppSession(
+            persistenceClaimID: UUID(),
+            container: container,
+            appState: AppState(container: container)
+        )
+        var state = AppLaunchState.suspending(AppSuspensionContext(id: UUID(), session: session))
+        XCTAssertEqual(state.resumeAction(in: .background), .wait)
+        XCTAssertEqual(state.resumeAction(in: .inactive), .wait)
+        XCTAssertEqual(state.resumeAction(in: .active), .wait)
+
+        // No further scene phase change follows this completion.
+        state = .suspended(.resting)
+        XCTAssertEqual(state.resumeAction(in: .active), .open)
+        XCTAssertEqual(state.resumeAction(in: .inactive), .open)
+    }
+
+    func testSuspensionFinishingInBackgroundWaitsForVisibilityAndHonorsRetryDelay() {
+        var state = AppLaunchState.suspended(.resting)
+        XCTAssertEqual(state.resumeAction(in: .background), .wait)
+        XCTAssertEqual(state.resumeAction(in: .inactive), .open)
+
+        state = .suspended(.waitingForRetry(resumeID: UUID()))
+        XCTAssertEqual(state.resumeAction(in: .inactive), .wait)
+        XCTAssertEqual(state.resumeAction(in: .active), .wait)
+        state = .suspended(.resting)
+        XCTAssertEqual(state.resumeAction(in: .active), .open)
+        state = .failed("Couldn't open")
+        XCTAssertEqual(state.resumeAction(in: .active), .wait)
+    }
+
     func testSupersededResumeCallbackCannotClaimNewerResume() {
         let oldID = UUID()
         let newID = UUID()
@@ -772,6 +804,8 @@ final class AppContainerBootstrapTests: TemporaryDirectoryTestCase {
         var state = AppLaunchState.suspended(.waitingForSupersededResume(
             openTask: supersededOpen
         ))
+        XCTAssertEqual(state.resumeAction(in: .background), .wait)
+        XCTAssertEqual(state.resumeAction(in: .active), .joinThenOpen(supersededOpen))
         switch state.resumeCallbackDisposition(for: oldID) {
         case .current:
             XCTFail("A suspended resume callback must be superseded")
@@ -793,6 +827,7 @@ final class AppContainerBootstrapTests: TemporaryDirectoryTestCase {
             openTask: Task<Void, Never> {},
             session: warmSession
         ))
+        XCTAssertEqual(state.resumeAction(in: .active), .wait)
         switch state.resumeCallbackDisposition(for: oldID) {
         case .current:
             XCTFail("An older resume callback claimed the newer resume")

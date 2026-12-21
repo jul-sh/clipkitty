@@ -1,3 +1,4 @@
+import ClipKittyBrowser
 @testable import ClipKittyiOS
 import XCTest
 
@@ -118,5 +119,45 @@ final class FeedSelectionStateTests: XCTestCase {
 
         state.toggleSelection(for: "three")
         XCTAssertTrue(state.selectedItemIDs.isEmpty)
+    }
+}
+
+@MainActor
+final class HomeFeedRestorationTests: XCTestCase {
+    func testFeedUpdatesKeepActiveDraftAndSheetIdentity() {
+        let restoration = HomeFeedRestoration()
+        restoration.updateFeed(query: "", filter: .all)
+        let draft = TextDraft()
+        restoration.sheet = .composingText(draft)
+        let sheetID = restoration.sheet?.id
+        draft.text = "  First line\nSecond line  "
+
+        restoration.updateFeed(query: "note", filter: .text)
+
+        guard case let .composingText(restored) = restoration.sheet else {
+            return XCTFail("Expected the New Text sheet to stay open")
+        }
+        XCTAssertEqual(restoration.sheet?.id, sheetID)
+        XCTAssertTrue(restored === draft)
+        XCTAssertEqual(restored.text, "  First line\nSecond line  ")
+    }
+
+    func testLateSaveCompletionDoesNotDismissNewDraftWithSameText() {
+        let restoration = HomeFeedRestoration()
+        let previous = TextDraft()
+        previous.text = "Note"
+        restoration.sheet = .composingText(previous)
+        restoration.dismissComposer(previous)
+        XCTAssertNil(restoration.sheet)
+
+        let next = TextDraft()
+        next.text = previous.text
+        restoration.sheet = .composingText(next)
+        restoration.dismissComposer(previous)
+
+        guard case let .composingText(current) = restoration.sheet else {
+            return XCTFail("A previous save dismissed the new draft")
+        }
+        XCTAssertTrue(current === next)
     }
 }

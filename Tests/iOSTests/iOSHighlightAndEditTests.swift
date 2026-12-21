@@ -1,4 +1,5 @@
 @testable import ClipKittyBrowser
+import ClipKittyCore
 @testable import ClipKittyiOS
 import ClipKittyRust
 import UIKit
@@ -357,6 +358,44 @@ final class iOSHighlightAndEditTests: XCTestCase {
             itemMetadata: makeMetadata(id: id),
             content: .text(value: text)
         )
+    }
+}
+
+@MainActor
+final class NotePreviewFontTests: XCTestCase {
+    func testSystemProportionalPreviewUsesTheScaledSystemFont() {
+        let preview = TextPreviewView(itemId: "note", text: "ill WWW", fontPreference: .system, previewStyle: .proportional)
+        let coordinator = preview.makeCoordinator()
+        let textView = preview.makeTextView(coordinator: coordinator)
+        let size = AppFontMetrics.size(16, for: .system)
+        let expected = UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: size))
+        XCTAssertEqual(textView.font, expected)
+
+        preview.updateTextView(textView, coordinator: coordinator)
+
+        XCTAssertEqual(textView.textStorage.attribute(.font, at: 0, effectiveRange: nil) as? UIFont, expected)
+    }
+
+    func testChangingSystemSpacingRestylesTheDraftAndTypingFontWithoutMovingTheCaret() {
+        var preview = TextPreviewView(itemId: "note", text: "saved", fontPreference: .system, previewStyle: .coding)
+        let coordinator = preview.makeCoordinator()
+        let textView = preview.makeTextView(coordinator: coordinator)
+        preview.updateTextView(textView, coordinator: coordinator)
+        let size = AppFontMetrics.size(16, for: .system)
+        let metrics = UIFontMetrics(forTextStyle: .body)
+        XCTAssertEqual(textView.font, metrics.scaledFont(for: .monospacedSystemFont(ofSize: size, weight: .regular)))
+
+        textView.delegate?.textViewDidBeginEditing?(textView)
+        textView.text = "unsaved draft"
+        textView.selectedRange = NSRange(location: 4, length: 0)
+        preview.previewStyle = .proportional
+        preview.updateTextView(textView, coordinator: coordinator)
+
+        let expected = metrics.scaledFont(for: .systemFont(ofSize: size))
+        XCTAssertEqual(textView.textStorage.attribute(.font, at: 0, effectiveRange: nil) as? UIFont, expected)
+        XCTAssertEqual(textView.typingAttributes[.font] as? UIFont, expected)
+        XCTAssertEqual(textView.text, "unsaved draft")
+        XCTAssertEqual(textView.selectedRange, NSRange(location: 4, length: 0))
     }
 }
 
