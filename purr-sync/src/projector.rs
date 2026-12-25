@@ -131,8 +131,14 @@ fn apply_text_edited(
         ItemAggregate::Live(live) => {
             let current = live.versions.content;
             if base_content_version < current {
-                // Stale: someone else already edited from a newer base.
-                // Fork to preserve both edits.
+                // A later bookmark or touch can supersede the checkpoint's
+                // edit marker without changing the text. Only fork if there
+                // are two distinct versions of user-authored content to keep.
+                if let TypeSpecificData::Text { value } = &live.snapshot.type_specific {
+                    if value == new_text {
+                        return ApplyResult::Ignored(IgnoreReason::AlreadyApplied);
+                    }
+                }
                 return fork_from_text_edit(agg, new_text);
             }
             if base_content_version > current {
@@ -385,6 +391,7 @@ fn apply_link_metadata_updated(
             } = new_snapshot.type_specific
             {
                 *link_meta = Some(metadata.clone());
+                new_snapshot.thumbnail_base64 = metadata.image_data_base64.clone();
             }
             let mut new_versions = live.versions;
             new_versions.metadata = new_versions.metadata.saturating_add(1);

@@ -19,7 +19,7 @@ use crate::types::{
 };
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use time::OffsetDateTime;
 
 /// Maximum deferred event retries before marking full resync needed.
@@ -94,15 +94,18 @@ impl BatchApplyResult {
         if self.needs_full_resync {
             return DownloadBatchOutcome::FullResyncRequired;
         }
+        // A conflict fork inserts a new clip. Count it just as full resync
+        // does so fork-only downloads also refresh the browser and index.
+        let applied = self.events_applied + self.events_forked;
         if self.materialization_failures > 0 {
             return DownloadBatchOutcome::PartialFailure {
-                applied_count: self.events_applied,
+                applied_count: applied,
                 failed_count: self.materialization_failures,
                 should_retry: true,
             };
         }
         DownloadBatchOutcome::Applied {
-            events_applied: self.events_applied,
+            events_applied: applied,
             snapshots_applied,
         }
     }
@@ -113,32 +116,34 @@ pub fn apply_remote_snapshots(
     pool: &Pool<SqliteConnectionManager>,
     snapshots: &[ItemSnapshot],
 ) -> SyncResult<usize> {
-    let sync = SyncStore::new(pool);
+    let mut conn = pool.get()?;
+    let tx = conn.transaction()?;
     let mut applied = 0;
-
     for snapshot in snapshots {
-        let existing = sync.fetch_snapshot(&snapshot.item_id)?;
-        let should_apply = match &existing {
-            None => true,
-            Some(existing) => snapshot.snapshot_revision > existing.snapshot_revision,
-        };
-
-        if should_apply {
-            sync.upsert_snapshot(snapshot)?;
-
-            // Update projection from snapshot aggregate.
-            let projection_state = projection_state_for_aggregate(
-                sync.fetch_projection(&snapshot.item_id)?,
-                &snapshot.aggregate,
-            );
-
-            sync.upsert_projection(&snapshot.item_id, &projection_state)?;
-
+        let existing = SyncStore::fetch_snapshot_on_connection(&tx, &snapshot.item_id)?;
+        if existing.is_none_or(|old| snapshot.snapshot_revision > old.snapshot_revision) {
+            install_checkpoint(&tx, snapshot)?;
             applied += 1;
         }
     }
-
+    tx.commit()?;
     Ok(applied)
+}
+
+/// A checkpoint only proves inclusion of the exact event ID it names. Two
+/// devices can edit from the same base version in the same second. Neither
+/// the timestamp nor the lexical order of UUIDs determines membership.
+fn install_checkpoint(tx: &rusqlite::Transaction<'_>, snapshot: &ItemSnapshot) -> SyncResult<()> {
+    let projection = projection_state_for_aggregate(
+        SyncStore::fetch_projection_on_connection(tx, &snapshot.item_id)?,
+        &snapshot.aggregate,
+    );
+    SyncStore::upsert_snapshot_on_connection(tx, snapshot)?;
+    SyncStore::upsert_projection_on_connection(tx, &snapshot.item_id, &projection)?;
+    if let Some(id) = snapshot.covers_through_event.as_deref() {
+        SyncStore::mark_event_applied_on_connection(tx, id)?;
+    }
+    Ok(())
 }
 
 /// Apply a single remote event.
@@ -149,8 +154,8 @@ pub fn apply_remote_event(
     let sync = SyncStore::new(pool);
 
     // Dedup check.
-    if sync.is_event_applied(&event.event_id)? {
-        return Ok(ApplyResult::Ignored(IgnoreReason::AlreadyApplied));
+    if let Some(reason) = sync.applied_event_reason(&event.event_id)? {
+        return Ok(ApplyResult::Ignored(reason));
     }
 
     // Forward compatibility: reject events from incompatible future versions.
@@ -171,10 +176,19 @@ pub fn apply_remote_event(
         }));
     }
 
-    // Load current aggregate from projection + snapshot.
-    let aggregate = load_aggregate(&sync, &event.item_id)?;
-
-    let mut result = projector::apply_event(aggregate.as_ref(), &event.payload);
+    let snapshot = sync.fetch_snapshot(&event.item_id)?;
+    // Backfill the exact marker of a checkpoint installed by an older client.
+    if let Some(id) = snapshot
+        .as_ref()
+        .and_then(|s| s.covers_through_event.as_deref())
+    {
+        if id == event.event_id {
+            sync.mark_event_applied(id)?;
+            return Ok(ApplyResult::Ignored(IgnoreReason::AlreadyApplied));
+        }
+    }
+    let mut result =
+        projector::apply_event(snapshot.as_ref().map(|s| &s.aggregate), &event.payload);
 
     // Enrich fork plans with the originating item's global ID.
     if let ApplyResult::Forked(ref mut plan) = result {
@@ -183,28 +197,20 @@ pub fn apply_remote_event(
 
     match &result {
         ApplyResult::Applied(delta) => {
-            // Persist the event.
-            sync.append_remote_event(event)?;
-            sync.mark_event_applied(&event.event_id)?;
-
-            // Update snapshot with new aggregate so subsequent loads see current state.
-            let existing_snap = sync.fetch_snapshot(&event.item_id)?;
-            let prev_rev = existing_snap.map(|s| s.snapshot_revision).unwrap_or(0);
+            // A failed snapshot write must leave the event retryable. Persist
+            // the event, aggregate, projection and its marker together.
+            let prev_rev = snapshot.map(|s| s.snapshot_revision).unwrap_or(0);
             let updated_snap = ItemSnapshot::compacted(
                 event.item_id.clone(),
                 prev_rev,
                 event.event_id.clone(),
                 delta.new_aggregate.clone(),
             );
-            sync.upsert_snapshot(&updated_snap)?;
-
-            // Update projection.
-            let projection_state = projection_state_for_aggregate(
-                sync.fetch_projection(&event.item_id)?,
-                &delta.new_aggregate,
-            );
-
-            sync.upsert_projection(&event.item_id, &projection_state)?;
+            let mut conn = pool.get()?;
+            let tx = conn.transaction()?;
+            SyncStore::append_remote_event_on_connection(&tx, event)?;
+            install_checkpoint(&tx, &updated_snap)?;
+            tx.commit()?;
         }
         ApplyResult::Ignored(_) => {
             // Mark as applied so we don't re-process.
@@ -229,6 +235,13 @@ pub fn apply_remote_event_batch(
     pool: &Pool<SqliteConnectionManager>,
     events: &[ItemEvent],
 ) -> SyncResult<BatchApplyResult> {
+    apply_batch(pool, events)
+}
+
+fn apply_batch<'a>(
+    pool: &Pool<SqliteConnectionManager>,
+    events: impl IntoIterator<Item = &'a ItemEvent>,
+) -> SyncResult<BatchApplyResult> {
     let mut result = BatchApplyResult::default();
 
     // Apply all new events.
@@ -238,6 +251,7 @@ pub fn apply_remote_event_batch(
                 result.events_applied += 1;
                 result.note_item_outcome(&event.item_id, true);
             }
+            ApplyResult::Ignored(IgnoreReason::LocalEcho) => result.events_ignored += 1,
             ApplyResult::Ignored(_) => {
                 result.events_ignored += 1;
                 result.note_item_outcome(&event.item_id, false);
@@ -275,64 +289,28 @@ fn retry_deferred_events(
 
         let mut progress = false;
         for event in &deferred {
-            let aggregate = load_aggregate(&sync, &event.item_id)?;
-            let mut apply_result = projector::apply_event(aggregate.as_ref(), &event.payload);
-
-            // Enrich fork plans with lineage.
-            if let ApplyResult::Forked(ref mut plan) = apply_result {
-                plan.forked_from = Some(event.item_id.clone());
-            }
-
-            match apply_result {
-                ApplyResult::Applied(delta) => {
-                    sync.remove_deferred_event(&event.event_id)?;
-                    sync.append_remote_event(event)?;
-                    sync.mark_event_applied(&event.event_id)?;
-
-                    // Update snapshot with new aggregate.
-                    let existing_snap = sync.fetch_snapshot(&event.item_id)?;
-                    let prev_rev = existing_snap.map(|s| s.snapshot_revision).unwrap_or(0);
-                    let updated_snap = ItemSnapshot::compacted(
-                        event.item_id.clone(),
-                        prev_rev,
-                        event.event_id.clone(),
-                        delta.new_aggregate.clone(),
-                    );
-                    sync.upsert_snapshot(&updated_snap)?;
-
-                    let projection_state = projection_state_for_aggregate(
-                        sync.fetch_projection(&event.item_id)?,
-                        &delta.new_aggregate,
-                    );
-                    sync.upsert_projection(&event.item_id, &projection_state)?;
-
+            // A newer checkpoint or a redelivery can have consumed this
+            // event since it was deferred. Use the same dedup path on retry.
+            match apply_remote_event(pool, event)? {
+                ApplyResult::Deferred(_) => continue,
+                ApplyResult::Applied(_) => {
                     result.events_applied += 1;
-                    result.events_deferred = result.events_deferred.saturating_sub(1);
                     result.note_item_outcome(&event.item_id, true);
-                    progress = true;
                 }
+                ApplyResult::Ignored(IgnoreReason::LocalEcho) => result.events_ignored += 1,
                 ApplyResult::Ignored(_) => {
-                    sync.remove_deferred_event(&event.event_id)?;
-                    sync.mark_event_applied(&event.event_id)?;
                     result.events_ignored += 1;
-                    result.events_deferred = result.events_deferred.saturating_sub(1);
                     result.note_item_outcome(&event.item_id, false);
-                    progress = true;
                 }
                 ApplyResult::Forked(plan) => {
-                    sync.remove_deferred_event(&event.event_id)?;
-                    sync.append_remote_event(event)?;
-                    sync.mark_event_applied(&event.event_id)?;
                     result.events_forked += 1;
-                    result.events_deferred = result.events_deferred.saturating_sub(1);
                     result.note_item_outcome(&event.item_id, true);
                     result.fork_plans.push((event.item_id.clone(), plan));
-                    progress = true;
-                }
-                ApplyResult::Deferred(_) => {
-                    // Still deferred — leave in place.
                 }
             }
+            sync.remove_deferred_event(&event.event_id)?;
+            result.events_deferred = result.events_deferred.saturating_sub(1);
+            progress = true;
         }
 
         if !progress {
@@ -375,88 +353,48 @@ fn retry_deferred_events(
     Ok(())
 }
 
-fn events_after_checkpoints<'a>(
-    checkpoints: &[ItemSnapshot],
-    tail_events: &'a [ItemEvent],
-) -> (Vec<&'a ItemEvent>, usize) {
-    let checkpoint_watermarks: HashMap<&str, &str> = checkpoints
-        .iter()
-        .filter_map(|snapshot| {
-            snapshot
-                .covers_through_event
-                .as_deref()
-                .map(|event_id| (snapshot.item_id.as_str(), event_id))
-        })
-        .collect();
-
-    let mut events_by_item: BTreeMap<&str, Vec<&ItemEvent>> = BTreeMap::new();
-    for event in tail_events {
-        events_by_item
-            .entry(event.item_id.as_str())
-            .or_default()
-            .push(event);
-    }
-
-    let mut filtered = Vec::new();
-    let mut covered_count = 0;
-
-    for (item_id, mut events) in events_by_item {
-        events.sort_by(|left, right| {
-            left.recorded_at
-                .cmp(&right.recorded_at)
-                .then_with(|| left.event_id.cmp(&right.event_id))
-        });
-
-        if let Some(watermark_event_id) = checkpoint_watermarks.get(item_id) {
-            if let Some(watermark_index) = events
-                .iter()
-                .position(|event| event.event_id == *watermark_event_id)
-            {
-                covered_count += watermark_index + 1;
-                filtered.extend(events.into_iter().skip(watermark_index + 1));
-                continue;
-            }
-        }
-
-        filtered.extend(events);
-    }
-
-    (filtered, covered_count)
-}
-
-/// Full resync: clear local sync state, apply checkpoints, then replay tail events.
-///
-/// Tail events are filtered per-item: when a checkpoint references a
-/// `covers_through_event` that is still present in the CloudKit tail query,
-/// all events through that watermark are skipped. Events for items with no
-/// checkpoint are replayed in deterministic recorded_at/event_id order.
+/// Full resync from cloud checkpoints and their tail.
 pub fn full_resync(
     pool: &Pool<SqliteConnectionManager>,
     checkpoints: &[ItemSnapshot],
     tail_events: &[ItemEvent],
 ) -> SyncResult<FullResyncResult> {
+    full_resync_with_local_bases(pool, checkpoints, &[], tail_events)
+}
+
+/// Preserve local history when a checkpoint is absent or unchanged. Never
+/// reuse proof of application across a replacement of the aggregate: a
+/// different checkpoint may still need an edit already applied locally.
+pub fn full_resync_with_local_bases(
+    pool: &Pool<SqliteConnectionManager>,
+    checkpoints: &[ItemSnapshot],
+    local_bases: &[ItemSnapshot],
+    tail_events: &[ItemEvent],
+) -> SyncResult<FullResyncResult> {
     let sync = SyncStore::new(pool);
     let mut result = FullResyncResult::default();
-
-    // Clear all sync state.
-    sync.clear_sync_state()?;
-
-    // Apply each checkpoint: upsert snapshot + projection.
-    for snapshot in checkpoints {
-        sync.upsert_snapshot(snapshot)?;
-
-        let projection_state = match &snapshot.aggregate {
-            ItemAggregate::Live(live) => ProjectionState::PendingMaterialization {
-                versions: live.versions,
-            },
-            ItemAggregate::Tombstoned(tomb) => ProjectionState::Tombstoned {
-                versions: tomb.versions,
-            },
-        };
-
-        sync.upsert_projection(&snapshot.item_id, &projection_state)?;
-
-        result.checkpoints_applied += 1;
+    {
+        let mut conn = pool.get()?;
+        let tx = conn.transaction()?;
+        SyncStore::clear_replay_bases(&tx)?;
+        let replacements: HashMap<_, _> = checkpoints
+            .iter()
+            .map(|snapshot| (&snapshot.item_id, &snapshot.aggregate))
+            .collect();
+        for base in local_bases {
+            if replacements
+                .get(&base.item_id)
+                .is_none_or(|aggregate| **aggregate == base.aggregate)
+            {
+                install_checkpoint(&tx, base)?;
+            }
+        }
+        SyncStore::retain_events_for_bases(&tx)?;
+        for snapshot in checkpoints {
+            install_checkpoint(&tx, snapshot)?;
+            result.checkpoints_applied += 1;
+        }
+        tx.commit()?;
     }
 
     // Stamp the resync before replaying the tail. The tail replay goes through
@@ -465,13 +403,11 @@ pub fn full_resync(
     // the loop this damper exists to break.
     sync.mark_full_resync_requested()?;
 
-    let (tail_events_to_apply, covered_tail_events) =
-        events_after_checkpoints(checkpoints, tail_events);
-    result.tail_events_ignored += covered_tail_events;
-
-    // Apply tail events that aren't already covered by checkpoints.
-    let tail_events_to_apply: Vec<ItemEvent> = tail_events_to_apply.into_iter().cloned().collect();
-    let batch_result = apply_remote_event_batch(pool, &tail_events_to_apply)?;
+    // Replay oldest first to limit deferred retries on long histories.
+    // Keep the delivery order for ties and never discard events by time.
+    let mut ordered: Vec<_> = tail_events.iter().collect();
+    ordered.sort_by_key(|event| event.recorded_at);
+    let batch_result = apply_batch(pool, ordered)?;
     result.tail_events_applied += batch_result.events_applied + batch_result.events_forked;
     result.tail_events_ignored += batch_result.events_ignored;
     result.tail_events_deferred += batch_result.events_deferred;
@@ -493,21 +429,6 @@ pub fn full_resync_from_snapshots(
 ) -> SyncResult<usize> {
     let result = full_resync(pool, snapshots, &[])?;
     Ok(result.checkpoints_applied)
-}
-
-/// Load the current aggregate for an item from the projection and snapshot.
-fn load_aggregate(sync: &SyncStore, item_id: &str) -> SyncResult<Option<ItemAggregate>> {
-    // First check projection for version info.
-    let projection = sync.fetch_projection(item_id)?;
-    if projection.is_none() {
-        // No projection entry — check if there's a snapshot.
-        let snapshot = sync.fetch_snapshot(item_id)?;
-        return Ok(snapshot.map(|s| s.aggregate));
-    }
-
-    // Projection exists — use snapshot as authoritative aggregate.
-    let snapshot = sync.fetch_snapshot(item_id)?;
-    Ok(snapshot.map(|s| s.aggregate))
 }
 
 fn projection_state_for_aggregate(

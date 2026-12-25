@@ -108,9 +108,10 @@ final class iOSFeedSnapshotTests: XCTestCase {
         }
         handle.revoke()
 
-        guard case .cancelled = await outcomeTask.value else {
-            return XCTFail("expected a typed query to wait on the live store, not the snapshot")
+        guard case let .failure(.databaseOperationFailed(_, error)) = await outcomeTask.value else {
+            return XCTFail("A typed query must report a revoked live store")
         }
+        XCTAssertTrue(error is StoreUnavailableError)
     }
 
     @MainActor
@@ -131,8 +132,9 @@ final class iOSFeedSnapshotTests: XCTestCase {
         }
         handle.revoke()
 
-        guard case .cancelled = await outcomeTask.value else {
-            return XCTFail("expected disabled snapshotting to defer to the live store")
+        guard case let .failure(.databaseOperationFailed(_, error)) = await outcomeTask.value else {
+            return XCTFail("With snapshots disabled, revoking the live store must fail the initial search")
         }
+        XCTAssertTrue(error is StoreUnavailableError)
     }
 }

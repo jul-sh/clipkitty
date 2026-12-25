@@ -118,7 +118,7 @@ struct BrowserView: View {
         switch viewModel.contentState {
         case let .failed(_, message, _):
             BrowserPreviewPane.error(message)
-        case .idle, .loading, .loaded:
+        case .idle, .suspended, .loading, .loaded:
             HStack(spacing: 0) {
                 BrowserResultsList(
                     viewModel: viewModel,

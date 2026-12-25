@@ -79,7 +79,7 @@ enum TransferImageValidator {
 
     /// This work may parse and downsample compressed image data. Callers that
     /// can originate on the main actor must use `PasteboardItemEncoder.prepareAll`,
-    /// which dispatches image validation to a detached worker.
+    /// which dispatches image validation to a bounded worker.
     static func nativeTypeIdentifier(
         for data: Data,
         policy: Policy = .outbound
@@ -185,7 +185,7 @@ struct PreparedPasteboardBatch {
     /// Exposes the validated native bytes for consumers that need one image
     /// without first erasing its type through a UIKit `[String: Any]` value.
     /// The share sheet uses this to preserve GIF/APNG/WebP animation while
-    /// keeping ImageIO validation on the detached preparation worker above.
+    /// keeping ImageIO validation on the bounded preparation queue.
     var singleNativeImage: PreparedNativeImage? {
         guard items.count == 1,
               case let .image(data, typeIdentifier) = items[0]
@@ -225,6 +225,12 @@ private enum PreparedPasteboardItem {
 /// or malformed selected clip can never replace the clipboard with a partial
 /// batch. Image parsing and the bounded decode probe always run off-main.
 enum PasteboardItemEncoder {
+    private static let worker = BoundedWorkQueue(
+        label: "com.clipkitty.pasteboard-encode",
+        maxConcurrent: 2,
+        qos: .userInitiated
+    )
+
     /// Text-only selections paste as one value in apps that consume only the
     /// first pasteboard item. Selections containing images retain native items.
     static func prepareCopy(_ contents: [ClipboardContent]) async -> PreparedPasteboardBatch? {
@@ -255,24 +261,11 @@ enum PasteboardItemEncoder {
             if case .image = $0 { return true }
             return false
         }) {
-            return prepareAllSynchronously(contents)
+            return try? prepareAllSynchronously(contents, checkCancellation: Task.checkCancellation)
         }
 
-        let operation = DetachedPasteboardPreparation()
-        let worker = Task.detached(priority: .userInitiated) {
-            guard !Task.isCancelled else {
-                operation.finish(nil)
-                return
-            }
-            operation.finish(prepareAllSynchronously(contents))
-        }
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                operation.install(continuation)
-            }
-        } onCancel: {
-            worker.cancel()
-            operation.cancel()
+        return await worker.run { cancellation in
+            try prepareAllSynchronously(contents, checkCancellation: cancellation.checkCancellation)
         }
     }
 
@@ -300,15 +293,15 @@ enum PasteboardItemEncoder {
     }
 
     private static func prepareAllSynchronously(
-        _ contents: [ClipboardContent]
-    ) -> PreparedPasteboardBatch? {
-        guard !Task.isCancelled,
-              iOSTransferLimits.validateItemCount(contents.count) == nil
-        else { return nil }
+        _ contents: [ClipboardContent],
+        checkCancellation: () throws -> Void
+    ) throws -> PreparedPasteboardBatch? {
+        try checkCancellation()
+        guard iOSTransferLimits.validateItemCount(contents.count) == nil else { return nil }
         var aggregateByteCount = 0
         for content in contents {
-            guard !Task.isCancelled,
-                  case let .success(byteCount) = iOSTransferLimits.payloadByteCount(content),
+            try checkCancellation()
+            guard case let .success(byteCount) = iOSTransferLimits.payloadByteCount(content),
                   case let .success(nextAggregate) = iOSTransferLimits.adding(
                       byteCount,
                       to: aggregateByteCount
@@ -322,74 +315,10 @@ enum PasteboardItemEncoder {
         var preparedItems: [PreparedPasteboardItem] = []
         preparedItems.reserveCapacity(contents.count)
         for content in contents {
-            guard !Task.isCancelled,
-                  let item = prepare(content)
-            else { return nil }
+            try checkCancellation()
+            guard let item = prepare(content) else { return nil }
             preparedItems.append(item)
         }
         return PreparedPasteboardBatch(items: preparedItems)
-    }
-}
-
-/// Cancellation stops the UI task awaiting non-cooperative ImageIO work. The
-/// detached worker is stateless and may safely finish later; its result is
-/// ignored after cancellation.
-private final class DetachedPasteboardPreparation: @unchecked Sendable {
-    private enum State {
-        case idle
-        case awaiting(CheckedContinuation<PreparedPasteboardBatch?, Never>)
-        case finished(PreparedPasteboardBatch?)
-        case cancelled
-    }
-
-    private let lock = NSLock()
-    private var state = State.idle
-
-    func install(_ continuation: CheckedContinuation<PreparedPasteboardBatch?, Never>) {
-        lock.lock()
-        switch state {
-        case .idle:
-            state = .awaiting(continuation)
-            lock.unlock()
-        case let .finished(result):
-            lock.unlock()
-            continuation.resume(returning: result)
-        case .cancelled:
-            lock.unlock()
-            continuation.resume(returning: nil)
-        case .awaiting:
-            lock.unlock()
-            preconditionFailure("Pasteboard preparation installed twice")
-        }
-    }
-
-    func finish(_ result: PreparedPasteboardBatch?) {
-        lock.lock()
-        switch state {
-        case .idle:
-            state = .finished(result)
-            lock.unlock()
-        case let .awaiting(continuation):
-            state = .finished(result)
-            lock.unlock()
-            continuation.resume(returning: result)
-        case .cancelled, .finished:
-            lock.unlock()
-        }
-    }
-
-    func cancel() {
-        lock.lock()
-        switch state {
-        case .idle:
-            state = .cancelled
-            lock.unlock()
-        case let .awaiting(continuation):
-            state = .cancelled
-            lock.unlock()
-            continuation.resume(returning: nil)
-        case .cancelled, .finished:
-            lock.unlock()
-        }
     }
 }

@@ -241,6 +241,8 @@ pub enum IgnoreReason {
     },
     /// Operation on a tombstoned item that doesn't warrant resurrection.
     OperationOnTombstone,
+    /// This device already committed the event with its local clipboard row.
+    LocalEcho,
     /// Duplicate event (already applied).
     AlreadyApplied,
     /// Event's schema version is too new and incompatible.
@@ -284,7 +286,6 @@ pub struct ForkPlan {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Well-known dirty flag names stored in sync_dirty_flags.
-pub const FLAG_INDEX_DIRTY: &str = "index_dirty";
 pub const FLAG_NEEDS_FULL_RESYNC: &str = "needs_full_resync";
 
 // ─────────────────────────────────────────────────────────────────────────────

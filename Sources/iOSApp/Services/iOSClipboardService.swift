@@ -1,3 +1,4 @@
+import ClipKittyCore
 import ClipKittyRust
 import Foundation
 import ImageIO
@@ -28,14 +29,17 @@ enum PasteboardImageInspector {
     /// WebP, and HEIF representations are classified from their frames. Making
     /// a bounded thumbnail also proves the advertised bytes are decodable before
     /// Rust persistence accepts them as an image.
-    nonisolated static func analyze(_ data: Data) -> PasteboardImageAnalysis? {
-        guard !Task.isCancelled else { return nil }
+    nonisolated static func analyze(
+        _ data: Data,
+        checkCancellation: () throws -> Void = Task.checkCancellation
+    ) throws -> PasteboardImageAnalysis? {
+        try checkCancellation()
         // Validate actual dimensions and a decodable frame before creating the
         // larger persisted thumbnail. This rejects truncated headers and image
         // bombs consistently for pasteboard, photo, and drop ingestion.
-        guard TransferImageValidator.nativeTypeIdentifier(for: data) != nil,
-              !Task.isCancelled,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
+        guard TransferImageValidator.nativeTypeIdentifier(for: data) != nil else { return nil }
+        try checkCancellation()
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetCount(source) > 0
         else { return nil }
 
@@ -48,7 +52,8 @@ enum PasteboardImageInspector {
             source,
             0,
             options as CFDictionary
-        ), !Task.isCancelled else { return nil }
+        ) else { return nil }
+        try checkCancellation()
 
         return PasteboardImageAnalysis(
             thumbnail: UIImage(cgImage: thumbnailImage).jpegData(compressionQuality: 0.7),
@@ -56,27 +61,15 @@ enum PasteboardImageInspector {
         )
     }
 
-    /// ImageIO itself is not cooperatively cancellable. This bridge lets the
-    /// session teardown stop awaiting it immediately; the stateless detached
-    /// worker may safely finish later and its result is discarded.
-    nonisolated static func analyzeCancellable(
-        _ data: Data
-    ) async -> PasteboardImageAnalysis? {
-        let operation = AutomaticPasteboardAsyncLoad<PasteboardImageAnalysis>()
-        let worker = Task.detached(priority: .userInitiated) {
-            guard !Task.isCancelled else {
-                operation.finish(nil)
-                return
-            }
-            operation.finish(analyze(data))
-        }
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                _ = operation.install(continuation)
-            }
-        } onCancel: {
-            worker.cancel()
-            operation.cancel()
+    private static let worker = BoundedWorkQueue(
+        label: "com.clipkitty.pasteboard-inspect",
+        maxConcurrent: 2,
+        qos: .userInitiated
+    )
+
+    nonisolated static func analyzeCancellable(_ data: Data) async -> PasteboardImageAnalysis? {
+        await worker.run { cancellation in
+            try analyze(data, checkCancellation: cancellation.checkCancellation)
         }
     }
 }
@@ -120,142 +113,6 @@ struct AutomaticPasteboardLimits {
 
     let maximumTextByteCount: Int
     let maximumImageByteCount: Int
-}
-
-/// Bridges an `NSItemProvider` progress operation into structured
-/// cancellation. Cancellation resumes the awaiting task immediately and also
-/// cancels the provider operation; a late provider callback is ignored.
-private final class AutomaticPasteboardAsyncLoad<Value>: @unchecked Sendable {
-    private enum State {
-        case idle
-        case awaiting(CheckedContinuation<Value?, Never>)
-        case finished(Value?)
-        case cancelled
-    }
-
-    private let lock = NSLock()
-    private var state: State = .idle
-    private var progress: Progress?
-
-    @discardableResult
-    func install(_ continuation: CheckedContinuation<Value?, Never>) -> Bool {
-        let immediateValue: Value??
-        let shouldStart: Bool
-        lock.lock()
-        switch state {
-        case .idle:
-            state = .awaiting(continuation)
-            immediateValue = nil
-            shouldStart = true
-        case let .finished(value):
-            immediateValue = .some(value)
-            shouldStart = false
-        case .cancelled:
-            immediateValue = .some(nil)
-            shouldStart = false
-        case .awaiting:
-            lock.unlock()
-            preconditionFailure("async load continuation installed more than once")
-        }
-        lock.unlock()
-        if let immediateValue {
-            continuation.resume(returning: immediateValue)
-        }
-        return shouldStart
-    }
-
-    func install(_ progress: Progress?) {
-        let shouldCancel: Bool
-        lock.lock()
-        self.progress = progress
-        if case .cancelled = state {
-            shouldCancel = true
-        } else {
-            shouldCancel = false
-        }
-        lock.unlock()
-        if shouldCancel {
-            progress?.cancel()
-        }
-    }
-
-    func finish(_ value: Value?) {
-        let continuation: CheckedContinuation<Value?, Never>?
-        lock.lock()
-        switch state {
-        case .idle:
-            state = .finished(value)
-            continuation = nil
-        case let .awaiting(waiter):
-            state = .finished(value)
-            continuation = waiter
-        case .finished, .cancelled:
-            continuation = nil
-        }
-        lock.unlock()
-        continuation?.resume(returning: value)
-    }
-
-    func cancel() {
-        let continuation: CheckedContinuation<Value?, Never>?
-        let progress: Progress?
-        lock.lock()
-        switch state {
-        case .idle:
-            state = .cancelled
-            continuation = nil
-        case let .awaiting(waiter):
-            state = .cancelled
-            continuation = waiter
-        case .finished, .cancelled:
-            continuation = nil
-        }
-        progress = self.progress
-        lock.unlock()
-        progress?.cancel()
-        continuation?.resume(returning: nil)
-    }
-}
-
-private enum AutomaticPasteboardFileLoadResult {
-    case content(Data)
-    case oversized
-    case representationUnavailable
-    case temporarilyUnavailable
-}
-
-private extension NSItemProvider.ErrorCode {
-    /// `NSItemProviderUnavailableCoercionError`; the SDK does not currently
-    /// import a Swift case name for this public Objective-C enum value.
-    static let clipKittyUnavailableCoercionRawValue = -1200
-}
-
-private enum AutomaticPasteboardBoundedFileReader {
-    nonisolated static func read(
-        from url: URL,
-        maximumByteCount: Int
-    ) -> AutomaticPasteboardFileLoadResult {
-        guard maximumByteCount >= 0 else { return .oversized }
-        do {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-
-            // Check the file length before allocating a Data buffer. The later
-            // read remains bounded as defense against a provider changing the
-            // file between this preflight and the read.
-            let fileSize = try handle.seekToEnd()
-            guard fileSize <= UInt64(maximumByteCount) else { return .oversized }
-            try handle.seek(toOffset: 0)
-            let readLimit = maximumByteCount == Int.max
-                ? Int.max
-                : maximumByteCount + 1
-            let data = try handle.read(upToCount: readLimit) ?? Data()
-            guard data.count <= maximumByteCount else { return .oversized }
-            return .content(data)
-        } catch {
-            return .temporarilyUnavailable
-        }
-    }
 }
 
 /// Loads the first-item representation without synchronously asking
@@ -333,7 +190,7 @@ enum AutomaticPasteboardLoader {
         var sawTemporarilyUnavailableRepresentation = false
         for identifier in typeIdentifiers {
             guard !Task.isCancelled else { return .temporarilyUnavailable }
-            let fileResult = await loadFile(
+            let fileResult = await ProviderFileReader.load(
                 from: provider,
                 typeIdentifier: identifier,
                 maximumByteCount: maximumByteCount
@@ -352,13 +209,13 @@ enum AutomaticPasteboardLoader {
             case .oversized:
                 sawOversizedRepresentation = true
                 continue
-            case .temporarilyUnavailable:
+            case .failed:
                 // A promised file that cannot currently be read may represent
                 // denied paste access or a lazy Universal Clipboard transfer.
                 // Do not request the same bytes again through the data API.
                 sawTemporarilyUnavailableRepresentation = true
                 continue
-            case .representationUnavailable:
+            case .unavailable:
                 break
             }
 
@@ -392,45 +249,11 @@ enum AutomaticPasteboardLoader {
             : .temporarilyUnavailable
     }
 
-    private static func loadFile(
-        from provider: NSItemProvider,
-        typeIdentifier: String,
-        maximumByteCount: Int
-    ) async -> AutomaticPasteboardFileLoadResult {
-        guard provider.hasRepresentationConforming(
-            toTypeIdentifier: typeIdentifier,
-            fileOptions: []
-        ) else {
-            return .representationUnavailable
-        }
-
-        return await load { completion in
-            provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, error in
-                guard let url else {
-                    let cocoaError = error as NSError?
-                    if cocoaError?.domain == NSItemProvider.errorDomain,
-                       cocoaError?.code == NSItemProvider.ErrorCode
-                       .clipKittyUnavailableCoercionRawValue
-                    {
-                        completion(.representationUnavailable)
-                    } else {
-                        completion(.temporarilyUnavailable)
-                    }
-                    return
-                }
-                completion(AutomaticPasteboardBoundedFileReader.read(
-                    from: url,
-                    maximumByteCount: maximumByteCount
-                ))
-            }
-        } ?? .temporarilyUnavailable
-    }
-
     private static func loadData(
         from provider: NSItemProvider,
         typeIdentifier: String
     ) async -> Data? {
-        await load { completion in
+        await withCancellableProgress { completion in
             provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
                 completion(data)
             }
@@ -438,7 +261,7 @@ enum AutomaticPasteboardLoader {
     }
 
     private static func loadURL(from provider: NSItemProvider) async -> URL? {
-        await load { completion in
+        await withCancellableProgress { completion in
             provider.loadObject(ofClass: URL.self) { url, _ in
                 completion(url)
             }
@@ -446,26 +269,10 @@ enum AutomaticPasteboardLoader {
     }
 
     private static func loadString(from provider: NSItemProvider) async -> String? {
-        await load { completion in
+        await withCancellableProgress { completion in
             provider.loadObject(ofClass: NSString.self) { string, _ in
                 completion(string as? String)
             }
-        }
-    }
-
-    private static func load<Value>(
-        start: (@escaping @Sendable (Value?) -> Void) -> Progress?
-    ) async -> Value? {
-        let operation = AutomaticPasteboardAsyncLoad<Value>()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                guard operation.install(continuation) else { return }
-                operation.install(start { value in
-                    operation.finish(value)
-                })
-            }
-        } onCancel: {
-            operation.cancel()
         }
     }
 }

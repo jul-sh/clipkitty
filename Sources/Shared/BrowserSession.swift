@@ -38,13 +38,16 @@ public enum QueryLoadPhase {
 
 public enum BrowserContentState {
     case idle(request: SearchRequest)
+    /// Preserve the requested query separately from the last visible page. A
+    /// pending query may differ from that page when the store is suspended.
+    case suspended(request: SearchRequest, previous: LoadedBrowserContent?)
     case loading(request: SearchRequest, previous: LoadedBrowserContent?, phase: QueryLoadPhase)
     case loaded(LoadedBrowserContent)
     case failed(request: SearchRequest, message: String, previous: LoadedBrowserContent?)
 
     public var request: SearchRequest {
         switch self {
-        case let .idle(request), let .loading(request, _, _), let .failed(request, _, _):
+        case let .idle(request), let .suspended(request, _), let .loading(request, _, _), let .failed(request, _, _):
             return request
         case let .loaded(content):
             return content.response.request
@@ -55,7 +58,7 @@ public enum BrowserContentState {
         switch self {
         case let .loaded(content):
             return content
-        case let .loading(_, previous, _), let .failed(_, _, previous):
+        case let .suspended(_, previous), let .loading(_, previous, _), let .failed(_, _, previous):
             return previous
         case .idle:
             return nil
@@ -67,25 +70,11 @@ public enum BrowserContentState {
     }
 
     public var items: [ItemMatch] {
-        switch self {
-        case let .loaded(content):
-            return content.response.items
-        case let .loading(_, previous, _), let .failed(_, _, previous):
-            return previous?.response.items ?? []
-        case .idle:
-            return []
-        }
+        response?.items ?? []
     }
 
     public var firstPreviewPayload: PreviewPayload? {
-        switch self {
-        case let .loaded(content):
-            return content.response.firstPreviewPayload
-        case let .loading(_, previous, _), let .failed(_, _, previous):
-            return previous?.response.firstPreviewPayload
-        case .idle:
-            return nil
-        }
+        response?.firstPreviewPayload
     }
 }
 
@@ -336,6 +325,7 @@ public enum DeleteMutation {
 }
 
 public struct DeleteTransaction {
+    let id = UUID()
     public var deletedItemIds: [String]
     public let contentSnapshot: LoadedBrowserContent?
     public let selectionSnapshot: SelectionState

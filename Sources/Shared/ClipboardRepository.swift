@@ -190,6 +190,11 @@ private final class DeferredClipboardSearchOperation: ClipboardSearchOperation, 
         case finished
     }
 
+    private enum Admission {
+        case running(ClipKittyRust.SearchOperation)
+        case finished(RepositorySearchOutcome)
+    }
+
     private let handle: DeferredStoreHandle
     private let query: String
     private let filter: ItemQueryFilter
@@ -224,34 +229,37 @@ private final class DeferredClipboardSearchOperation: ClipboardSearchOperation, 
     }
 
     func awaitOutcome() async -> RepositorySearchOutcome {
-        guard let store = await handle.awaitStore() else {
-            lock.lock()
-            state = .finished
-            lock.unlock()
-            return .cancelled
+        let store = await handle.awaitStore()
+        switch admit(store) {
+        case let .finished(outcome):
+            return outcome
+        case let .running(operation):
+            let outcome = await RustClipboardSearchOperation(operation: operation).awaitOutcome()
+            lock.withLock { state = .finished }
+            return outcome
         }
+    }
 
+    private func admit(_ store: ClipKittyRust.ClipboardStore?) -> Admission {
         lock.lock()
+        defer { lock.unlock() }
         switch state {
         case .cancelledWhileWaiting:
             state = .finished
-            lock.unlock()
-            return .cancelled
+            return .finished(.cancelled)
         case .waiting:
+            guard let store else {
+                state = .finished
+                return .finished(.failure(.databaseOperationFailed(operation: "search", underlying: StoreUnavailableError())))
+            }
             let operation = store.startSearch(
                 query: query,
                 filter: filter,
                 presentation: presentation
             )
             state = .running(operation)
-            lock.unlock()
-            let outcome = await RustClipboardSearchOperation(operation: operation).awaitOutcome()
-            lock.lock()
-            state = .finished
-            lock.unlock()
-            return outcome
+            return .running(operation)
         case .running, .finished:
-            lock.unlock()
             preconditionFailure("deferred search awaited more than once")
         }
     }
@@ -473,17 +481,10 @@ public final class ClipboardRepository: @unchecked Sendable {
 
     public func updateLinkMetadata(
         itemId: String,
-        title: String?,
-        description: String?,
-        imageData: Data?
+        state: LinkMetadataState
     ) async -> Result<Void, ClipboardError> {
         await run("updateLinkMetadata") { store in
-            try store.updateLinkMetadata(
-                itemId: itemId,
-                title: title,
-                description: description,
-                imageData: imageData
-            )
+            try store.updateLinkMetadata(itemId: itemId, state: state)
         }
     }
 
@@ -520,6 +521,23 @@ public final class ClipboardRepository: @unchecked Sendable {
     public func clear() async -> Result<Void, ClipboardError> {
         await run("clear") { store in
             try store.clear()
+        }
+    }
+
+    /// Finish interrupted indexing even when the iCloud engine never starts.
+    /// Let suspension and foreground writes run between bounded batches.
+    public func resumeIndexMaintenance() async -> Result<UInt64, ClipboardError> {
+        await runCancellable("processIndexQueue") { store in
+            var total: UInt64 = 0
+            while true {
+                try Task.checkCancellation()
+                switch try store.processIndexQueue(maxItems: 64) {
+                case let .completed(processed):
+                    return total + processed
+                case let .moreRemaining(processed, _):
+                    total += processed
+                }
+            }
         }
     }
 

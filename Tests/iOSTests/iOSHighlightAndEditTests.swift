@@ -317,6 +317,7 @@ final class iOSHighlightAndEditTests: XCTestCase {
     private func makeViewModel(client: MockiOSBrowserStoreClient) -> BrowserViewModel {
         BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}

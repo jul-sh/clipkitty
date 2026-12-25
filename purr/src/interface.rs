@@ -210,98 +210,115 @@ pub enum LinkMetadataState {
     Failed,
 }
 
-impl LinkMetadataPayload {
-    fn normalized_description(description: Option<&str>) -> Option<String> {
-        description
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(String::from)
-    }
-}
-
 impl LinkMetadataState {
-    /// Convert to database fields (title, description, image_data)
-    /// NULL title = pending, empty title = failed, otherwise = loaded.
-    pub fn to_database_fields(&self) -> (Option<String>, Option<String>, Option<Vec<u8>>) {
+    /// Keep empty/whitespace titles from ever becoming the failed-fetch sentinel
+    /// on an otherwise successful image-only update.
+    pub(crate) fn normalized(self) -> Self {
+        use LinkMetadataPayload::*;
+        let payload = match self {
+            Self::Pending | Self::Failed => return self,
+            Self::Loaded { payload } => payload,
+        };
+        let payload = match payload {
+            TitleOnly { title, description } => {
+                let Some(title) = nonempty_metadata_text(&title) else {
+                    return Self::Failed;
+                };
+                TitleOnly {
+                    title,
+                    description: description.as_deref().and_then(nonempty_metadata_text),
+                }
+            }
+            ImageOnly {
+                image_data,
+                description,
+            } => ImageOnly {
+                image_data,
+                description: description.as_deref().and_then(nonempty_metadata_text),
+            },
+            TitleAndImage {
+                title,
+                image_data,
+                description,
+            } => {
+                let description = description.as_deref().and_then(nonempty_metadata_text);
+                match nonempty_metadata_text(&title) {
+                    Some(title) => TitleAndImage {
+                        title,
+                        image_data,
+                        description,
+                    },
+                    None => ImageOnly {
+                        image_data,
+                        description,
+                    },
+                }
+            }
+        };
+        Self::Loaded { payload }
+    }
+
+    /// NULL title means pending without an image, or loaded with an image.
+    /// Only a failed fetch uses the empty string.
+    pub(crate) fn as_database_fields(&self) -> (Option<&str>, Option<&str>, Option<&[u8]>) {
         match self {
-            LinkMetadataState::Pending => (None, None, None),
-            LinkMetadataState::Failed => (Some(String::new()), None, None),
-            LinkMetadataState::Loaded { payload } => match payload {
+            Self::Pending => (None, None, None),
+            Self::Failed => (Some(""), None, None),
+            Self::Loaded { payload } => match payload {
                 LinkMetadataPayload::TitleOnly { title, description } => {
-                    (Some(title.clone()), description.clone(), None)
+                    (Some(title), description.as_deref(), None)
                 }
                 LinkMetadataPayload::ImageOnly {
                     image_data,
                     description,
-                } => (None, description.clone(), Some(image_data.clone())),
+                } => (None, description.as_deref(), Some(image_data)),
                 LinkMetadataPayload::TitleAndImage {
                     title,
                     image_data,
                     description,
-                } => (
-                    Some(title.clone()),
-                    description.clone(),
-                    Some(image_data.clone()),
-                ),
+                } => (Some(title), description.as_deref(), Some(image_data)),
             },
         }
     }
 
-    /// Reconstruct from database fields, surfacing invalid combinations instead of
-    /// silently coercing them into another state.
     pub fn from_database(
         title: Option<&str>,
         description: Option<&str>,
         image_data: Option<Vec<u8>>,
     ) -> Result<Self, String> {
-        let normalized_title = title
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(String::from);
-        let normalized_description = LinkMetadataPayload::normalized_description(description);
-
-        match (title, normalized_title, normalized_description, image_data) {
-            (None, None, None, None) => Ok(LinkMetadataState::Pending),
-            (Some(""), None, None, None) => Ok(LinkMetadataState::Failed),
-            (Some(raw_title), None, _, Some(_)) if raw_title.trim().is_empty() => {
-                Err("failed link metadata row unexpectedly stored image data".to_string())
+        let description = description.and_then(nonempty_metadata_text);
+        let payload = match (title, image_data) {
+            (None, None) if description.is_none() => return Ok(Self::Pending),
+            (Some(""), None) if description.is_none() => return Ok(Self::Failed),
+            (Some(title), _) if title.trim().is_empty() => {
+                return Err("invalid empty title in link metadata".to_string());
             }
-            (Some(raw_title), None, Some(_), None) if raw_title.trim().is_empty() => {
-                Err("failed link metadata row unexpectedly stored description".to_string())
+            (None, None) => {
+                return Err(
+                    "link metadata row stored a description without a title or image".to_string(),
+                );
             }
-            (Some(_), Some(title), description, None) => Ok(LinkMetadataState::Loaded {
-                payload: LinkMetadataPayload::TitleOnly { title, description },
-            }),
-            (None, None, description, Some(image_data)) => Ok(LinkMetadataState::Loaded {
-                payload: LinkMetadataPayload::ImageOnly {
-                    image_data,
-                    description,
-                },
-            }),
-            (Some(_), Some(title), description, Some(image_data)) => {
-                Ok(LinkMetadataState::Loaded {
-                    payload: LinkMetadataPayload::TitleAndImage {
-                        title,
-                        image_data,
-                        description,
-                    },
-                })
-            }
-            (None, None, Some(_), None) => {
-                Err("link metadata row stored a description without a title or image".to_string())
-            }
-            (None, Some(_), _, _) => Err(
-                "link metadata row normalized to a title without an underlying title column"
-                    .to_string(),
-            ),
-            (Some(raw_title), None, _, None) => Err(format!(
-                "link metadata row stored an invalid title value `{raw_title}`"
-            )),
-            (Some(raw_title), None, _, Some(_)) => Err(format!(
-                "link metadata row stored an invalid title value `{raw_title}`"
-            )),
-        }
+            (Some(title), None) => LinkMetadataPayload::TitleOnly {
+                title: title.trim().to_string(),
+                description,
+            },
+            (None, Some(image_data)) => LinkMetadataPayload::ImageOnly {
+                image_data,
+                description,
+            },
+            (Some(title), Some(image_data)) => LinkMetadataPayload::TitleAndImage {
+                title: title.trim().to_string(),
+                image_data,
+                description,
+            },
+        };
+        Ok(Self::Loaded { payload })
     }
+}
+
+fn nonempty_metadata_text(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// A file supplied by a caller when creating a file clipboard item.
@@ -786,7 +803,6 @@ pub struct SyncDeviceState {
 }
 
 /// Outcome of one bounded derived search-index maintenance pass.
-#[cfg(feature = "sync")]
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum IndexMaintenanceOutcome {
     Completed { processed: u64 },
@@ -889,7 +905,12 @@ impl From<crate::indexer::IndexerError> for ClipKittyError {
     }
 }
 
-#[cfg(feature = "sync")]
+impl From<rusqlite::Error> for ClipKittyError {
+    fn from(e: rusqlite::Error) -> Self {
+        crate::database::DatabaseError::from(e).into()
+    }
+}
+
 impl From<purr_sync::SyncError> for ClipKittyError {
     fn from(e: purr_sync::SyncError) -> Self {
         match e {

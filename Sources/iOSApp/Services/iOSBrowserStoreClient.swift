@@ -20,7 +20,6 @@ final class iOSBrowserStoreClient: BrowserStoreClient {
     private let recordsFeedSnapshot: Bool
     #if ENABLE_LINK_PREVIEWS
         private static let maximumConcurrentLinkRequests = 3
-        private static var linkRetryDeadlines: [String: ContinuousClock.Instant] = [:]
         private let shouldGenerateLinkPreviews: @MainActor () -> Bool
         private var acceptsLinkRequests = true
         private var linkRequests: [String: Task<ClipboardItem?, Never>] = [:]
@@ -126,19 +125,8 @@ final class iOSBrowserStoreClient: BrowserStoreClient {
             case .loaded:
                 return item
             case .pending, .failed:
-                let now = ContinuousClock.now
-                if let deadline = Self.linkRetryDeadlines[url], deadline > now { return nil }
-
-                let refreshed = await previewLoader.refreshLinkMetadata(url: url, itemId: itemId)
-                guard !Task.isCancelled else { return nil }
-                if let refreshed, case .link(_, .loaded) = refreshed.content {
-                    return refreshed
-                }
-                // A failed row may predate this version and represent a temporary
-                // error. Retry it, with a cooldown across foreground sessions.
-                Self.linkRetryDeadlines = Self.linkRetryDeadlines.filter { $0.value > now }
-                Self.linkRetryDeadlines[url] = .now + .seconds(300)
-                return refreshed
+                // Older clients marked temporary failures as permanent.
+                return await previewLoader.refreshLinkMetadata(url: url, itemId: itemId)
             }
         }
 

@@ -51,6 +51,10 @@ final class BrowserTypedFilterTests: XCTestCase {
             return XCTFail("Expected chip to own the keyboard over empty results, got \(viewModel.keyboardTarget)")
         }
         XCTAssertFalse(viewModel.hasUserNavigated, "An automatic grant is not user navigation, so no accent")
+        viewModel.moveSelection(by: 1)
+        guard case .pendingFilterChip = viewModel.keyboardTarget else {
+            return XCTFail("Down must not move focus into an empty list")
+        }
         viewModel.confirmSelection()
         XCTAssertEqual(
             viewModel.contentState.request,
@@ -266,6 +270,7 @@ final class BrowserTypedFilterTests: XCTestCase {
         let viewModel = BrowserViewModel(
             client: client,
             filterCatalog: BrowserFilterCatalog(includesFileItems: false),
+            shouldGenerateLinkPreviews: { false },
             onSelect: { itemId, _ in selectedItemIds.append(itemId) },
             onCopyOnly: { _, _ in },
             onDismiss: {},
@@ -359,6 +364,7 @@ final class BrowserTypedFilterTests: XCTestCase {
         let viewModel = BrowserViewModel(
             client: client,
             filterCatalog: BrowserFilterCatalog(includesFileItems: false),
+            shouldGenerateLinkPreviews: { false },
             onSelect: { itemId, _ in selectedItemIds.append(itemId) },
             onCopyOnly: { _, _ in },
             onDismiss: {},
@@ -476,6 +482,7 @@ final class BrowserTypedFilterTests: XCTestCase {
         BrowserViewModel(
             client: client,
             filterCatalog: BrowserFilterCatalog(includesFileItems: includesFileItems),
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {},

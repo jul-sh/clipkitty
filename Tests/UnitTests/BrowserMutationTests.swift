@@ -27,6 +27,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {},
@@ -34,14 +35,18 @@ final class BrowserMutationTests: XCTestCase {
         )
 
         viewModel.onAppear(initialSearchQuery: "")
-        await flushMainActor()
+        await settle { client.pendingFetchIds.contains("1") }
         client.resumeFetch(id: "1", with: makeItem(id: "1", text: "first"))
-        await flushMainActor()
+        let loaded = await settle { viewModel.selectedItem?.itemMetadata.itemId == "1" }
+        XCTAssertTrue(loaded)
 
         viewModel.deleteSelectedItem()
-        await flushMainActor()
-        try? await Task.sleep(for: .milliseconds(300))
-        await flushMainActor()
+        let rolledBack = await settle {
+            guard case .failed = viewModel.mutationState else { return false }
+            return viewModel.selectedItem?.itemMetadata.itemId == "1"
+        }
+        XCTAssertTrue(rolledBack)
+        XCTAssertEqual(client.deletedItemIds, ["1"])
 
         XCTAssertEqual(viewModel.itemIds, ["1", "2"])
         XCTAssertEqual(viewModel.selectedItemId, "1")
@@ -73,6 +78,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -110,6 +116,7 @@ final class BrowserMutationTests: XCTestCase {
         client.enqueueSearchResponse(response)
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -153,6 +160,7 @@ final class BrowserMutationTests: XCTestCase {
         client.enqueueSearchResponse(staleResponse)
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -208,6 +216,7 @@ final class BrowserMutationTests: XCTestCase {
         client.enqueueSearchResponse(response)
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -251,6 +260,7 @@ final class BrowserMutationTests: XCTestCase {
         client.enqueueSearchResponse(untaggedResponse)
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -288,6 +298,74 @@ final class BrowserMutationTests: XCTestCase {
         XCTAssertTrue(didReconcile)
     }
 
+    func testTagDuringUndoCommitsDeleteBeforeTagAndRefreshesOnce() async {
+        let client = MockBrowserStoreClient()
+        client.defersTagMutations = true
+        client.enqueueSearchResponse(BrowserSearchResponse(
+            request: SearchRequest(text: "", filter: .all),
+            items: [makeMatch(id: "1", excerpt: "one"), makeMatch(id: "2", excerpt: "two")],
+            firstItem: makeItem(id: "1", text: "one"),
+            totalCount: 2
+        ))
+        let viewModel = BrowserViewModel(
+            client: client,
+            shouldGenerateLinkPreviews: { false },
+            onSelect: { _, _ in },
+            onCopyOnly: { _, _ in },
+            onDismiss: {}
+        )
+        viewModel.onAppear(initialSearchQuery: "")
+        await settle { viewModel.selectedItem != nil }
+        viewModel.deleteItem(itemId: "2")
+        viewModel.addTagToSelectedItem(.bookmark)
+        let startedTag = await settle { !client.addTagRequests.isEmpty }
+        XCTAssertTrue(startedTag)
+        XCTAssertEqual(client.deletedItemIds, ["2"])
+        XCTAssertEqual(client.startedSearchRequests.count, 1)
+        viewModel.undoPendingDelete()
+        XCTAssertEqual(viewModel.itemIds, ["1"])
+
+        client.enqueueSearchResponse(BrowserSearchResponse(
+            request: SearchRequest(text: "", filter: .all),
+            items: [makeMatch(id: "1", excerpt: "one", tags: [.bookmark])],
+            firstItem: makeItem(id: "1", text: "one", tags: [.bookmark]),
+            totalCount: 1
+        ))
+        client.resumeAddTag(with: .success(()))
+        await settle { client.startedSearchRequests.count == 2 }
+        XCTAssertEqual(client.startedSearchRequests.count, 2)
+        XCTAssertEqual(client.addTagRequests.map(\.itemId), ["1"])
+        XCTAssertEqual(viewModel.selectedItem?.itemMetadata.tags, [.bookmark])
+    }
+
+    func testTagWhileAnotherPreviewLoadsPreservesItsFetchAndCachedTags() async {
+        let client = MockBrowserStoreClient()
+        client.enqueueSearchResponse(BrowserSearchResponse(
+            request: SearchRequest(text: "", filter: .all),
+            items: [makeMatch(id: "1", excerpt: "one"), makeMatch(id: "2", excerpt: "two")],
+            firstItem: makeItem(id: "1", text: "one"),
+            totalCount: 400
+        ))
+        let viewModel = BrowserViewModel(
+            client: client,
+            shouldGenerateLinkPreviews: { false },
+            onSelect: { _, _ in },
+            onCopyOnly: { _, _ in },
+            onDismiss: {}
+        )
+        viewModel.onAppear(initialSearchQuery: "")
+        await settle { viewModel.selectedItem != nil }
+        viewModel.select(itemId: "2", origin: .click)
+        viewModel.addTag(.bookmark, toItem: "1")
+        await settle { !client.addTagRequests.isEmpty }
+        client.resumeFetch(id: "2", with: makeItem(id: "2", text: "two"))
+        let loaded = await settle { viewModel.selectedItem?.itemMetadata.itemId == "2" }
+        XCTAssertTrue(loaded)
+        viewModel.select(itemId: "1", origin: .click)
+        XCTAssertEqual(viewModel.selectedItem?.itemMetadata.tags, [.bookmark])
+        XCTAssertEqual(viewModel.totalCount, 400)
+    }
+
     func testAddTagUpdatesPreviewOptimistically() async {
         let client = MockBrowserStoreClient()
         client.enqueueSearchResponse(BrowserSearchResponse(
@@ -305,6 +383,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -319,6 +398,33 @@ final class BrowserMutationTests: XCTestCase {
 
         XCTAssertTrue(viewModel.selectedItem?.itemMetadata.tags.contains(.bookmark) == true)
         XCTAssertTrue(viewModel.contentState.items.first?.itemMetadata.tags.contains(.bookmark) == true)
+    }
+
+    func testPreviewFetchStartedBeforeTagCommitKeepsCommittedTags() async {
+        let client = MockBrowserStoreClient()
+        client.enqueueSearchResponse(BrowserSearchResponse(
+            request: SearchRequest(text: "", filter: .all),
+            items: [makeMatch(id: "1", excerpt: "one")],
+            firstItem: nil,
+            totalCount: 1
+        ))
+        let viewModel = BrowserViewModel(
+            client: client,
+            shouldGenerateLinkPreviews: { false },
+            onSelect: { _, _ in },
+            onCopyOnly: { _, _ in },
+            onDismiss: {}
+        )
+        viewModel.onAppear(initialSearchQuery: "")
+        await settle { client.pendingFetchIds.contains("1") }
+        viewModel.addTagToSelectedItem(.bookmark)
+        await settle {
+            if case .idle = viewModel.mutationState { return true }
+            return false
+        }
+        client.resumeFetch(id: "1", with: makeItem(id: "1", text: "one"))
+        await settle { viewModel.selectedItem != nil }
+        XCTAssertEqual(viewModel.selectedItem?.itemMetadata.tags, [.bookmark])
     }
 
     /// A multi-item selection tags every item it names, in one transaction.
@@ -339,6 +445,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -369,6 +476,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -400,6 +508,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -436,6 +545,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -471,6 +581,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -504,6 +615,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -536,6 +648,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -573,6 +686,7 @@ final class BrowserMutationTests: XCTestCase {
         var notificationRequest: NotificationRequest?
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {},
@@ -621,6 +735,7 @@ final class BrowserMutationTests: XCTestCase {
         var dismissCount = 0
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {},
@@ -659,6 +774,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -699,6 +815,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -715,10 +832,15 @@ final class BrowserMutationTests: XCTestCase {
             return XCTFail("Expected pending delete before suspension")
         }
 
-        viewModel.prepareForSuspension()
-        await flushMainActor()
-
+        guard case let .awaiting(commit) = viewModel.prepareForSuspension() else {
+            return XCTFail("Expected suspension to wait for the pending delete")
+        }
+        await commit.value
         XCTAssertEqual(client.deletedItemIds, ["1"])
+        XCTAssertEqual(client.startedSearchRequests.count, 1)
+        guard case .suspended = viewModel.contentState else {
+            return XCTFail("Delete completion must not restart a suspended browser")
+        }
     }
 
     func testDeleteLastItemClearsSelection() async {
@@ -732,6 +854,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -765,6 +888,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -801,6 +925,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -843,6 +968,7 @@ final class BrowserMutationTests: XCTestCase {
         var notifications: [NotificationRequest] = []
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {},
@@ -888,6 +1014,7 @@ final class BrowserMutationTests: XCTestCase {
         ))
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -916,6 +1043,7 @@ final class BrowserMutationTests: XCTestCase {
         ))
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -948,6 +1076,7 @@ final class BrowserMutationTests: XCTestCase {
         ))
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -983,6 +1112,7 @@ final class BrowserMutationTests: XCTestCase {
         ))
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {},
@@ -1029,6 +1159,7 @@ final class BrowserMutationTests: XCTestCase {
         ]
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {},
@@ -1067,6 +1198,7 @@ final class BrowserMutationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {},

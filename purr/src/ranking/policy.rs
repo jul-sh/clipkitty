@@ -159,8 +159,8 @@ const RECENCY_BUCKET_LAST_QUARTER_MIN_AGE_SECS: i64 = RECENCY_BUCKET_LAST_MONTH_
 
 pub(super) fn compute_quality_tier(
     query_word_count: usize,
-    total_query_weight: u16,
-    words_matched_weight: u16,
+    total_query_weight: u64,
+    words_matched_weight: u64,
     exactness: ExactnessSignals,
     span_stats: Option<MatchSpanStats>,
 ) -> QualityTier {
@@ -184,7 +184,7 @@ pub(super) fn compute_quality_tier(
     let coverage_pct = if total_query_weight == 0 {
         100
     } else {
-        ((words_matched_weight as u32) * 100 / total_query_weight as u32) as u8
+        (words_matched_weight * 100 / total_query_weight) as u8
     };
     let dense_forward =
         stats.matched_count >= 2 && stats.in_sequence && stats.span <= stats.matched_count + 1;
@@ -208,8 +208,8 @@ pub(super) fn compute_quality_tier(
 pub(super) fn compute_quality_detail(
     prefix_preference_score: u8,
     match_class_score: u8,
-    total_query_weight: u16,
-    words_matched_weight: u16,
+    total_query_weight: u64,
+    words_matched_weight: u64,
     exactness: ExactnessSignals,
     span_stats: Option<MatchSpanStats>,
 ) -> QualityDetail {
@@ -245,7 +245,7 @@ fn compute_match_class_band(match_class_score: u8) -> MatchClassBand {
     }
 }
 
-fn compute_coverage_band(total_query_weight: u16, words_matched_weight: u16) -> CoverageBand {
+fn compute_coverage_band(total_query_weight: u64, words_matched_weight: u64) -> CoverageBand {
     if words_matched_weight == 0 {
         return CoverageBand::None;
     }
@@ -253,7 +253,7 @@ fn compute_coverage_band(total_query_weight: u16, words_matched_weight: u16) -> 
         return CoverageBand::Full;
     }
 
-    match ((words_matched_weight as u32) * 100 / total_query_weight as u32) as u8 {
+    match (words_matched_weight * 100 / total_query_weight) as u8 {
         0 => CoverageBand::None,
         1..=59 => CoverageBand::Weak,
         60..=79 => CoverageBand::Adequate,

@@ -109,30 +109,17 @@ fn execute_search_sync(
     presentation: ListPresentationProfile,
 ) -> Result<Untagged<Vec<ItemMatch>>, ClipKittyError> {
     let assembler = SearchResultAssembler::new(db, cache, token, runtime, presentation);
-    let (content_type_filter, tag_filter) = crate::search_result_builder::split_filter(filter);
 
     if uses_short_query_path(parsed_query) {
         return match parsed_query {
-            search::SearchQuery::Plain { text } => assembler.search_short_query(
-                text,
-                ShortQueryMode::PrefixThenContains,
-                content_type_filter.as_ref(),
-                tag_filter,
-            ),
-            search::SearchQuery::PreferPrefix { stripped_text, .. } => assembler
-                .search_short_query(
-                    stripped_text,
-                    ShortQueryMode::PrefixOnly,
-                    content_type_filter.as_ref(),
-                    tag_filter,
-                ),
+            search::SearchQuery::Plain { text } => {
+                assembler.search_short_query(text, ShortQueryMode::PrefixThenContains, filter)
+            }
+            search::SearchQuery::PreferPrefix { stripped_text, .. } => {
+                assembler.search_short_query(stripped_text, ShortQueryMode::PrefixOnly, filter)
+            }
         };
     }
 
-    assembler.search_trigram_query(
-        indexer,
-        parsed_query,
-        content_type_filter.as_ref(),
-        tag_filter,
-    )
+    assembler.search_trigram_query(indexer, parsed_query, filter)
 }

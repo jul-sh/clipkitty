@@ -13,7 +13,7 @@ use purr_sync::types::{
     ApplyResult, DeferredReason, FileSnapshotEntry, ForkPlan, IgnoreReason, IndexQueueEntry,
     ItemAggregate, ItemEventPayload, ItemSnapshotData, LinkMetadataSnapshot, LiveItemState,
     ProjectionDelta, TombstoneState, TypeSpecificData, VersionDomain, VersionVector,
-    COMPACTION_EVENT_THRESHOLD, FLAG_INDEX_DIRTY, FLAG_NEEDS_FULL_RESYNC, SYNC_SCHEMA_VERSION,
+    COMPACTION_EVENT_THRESHOLD, FLAG_NEEDS_FULL_RESYNC, SYNC_SCHEMA_VERSION,
     TOMBSTONE_SNAPSHOT_RETENTION_SECS,
 };
 
@@ -573,7 +573,7 @@ mod projector_tests {
         let metadata = LinkMetadataSnapshot {
             title: Some("Example".to_string()),
             description: Some("A website".to_string()),
-            image_data_base64: None,
+            image_data_base64: Some("AQID".to_string()),
         };
         let payload = ItemEventPayload::LinkMetadataUpdated {
             metadata: metadata.clone(),
@@ -588,6 +588,7 @@ mod projector_tests {
                 match &delta.new_aggregate {
                     ItemAggregate::Live(live) => {
                         assert_eq!(live.versions.metadata, 2);
+                        assert_eq!(live.snapshot.thumbnail_base64, metadata.image_data_base64);
                         match &live.snapshot.type_specific {
                             TypeSpecificData::Link {
                                 metadata: Some(m), ..
@@ -811,11 +812,11 @@ mod store_tests {
         let db = test_db();
         let sync = SyncStore::new(&db.pool().unwrap());
 
-        assert!(!sync.get_dirty_flag(FLAG_INDEX_DIRTY).unwrap());
-        sync.set_dirty_flag(FLAG_INDEX_DIRTY, true).unwrap();
-        assert!(sync.get_dirty_flag(FLAG_INDEX_DIRTY).unwrap());
-        sync.set_dirty_flag(FLAG_INDEX_DIRTY, false).unwrap();
-        assert!(!sync.get_dirty_flag(FLAG_INDEX_DIRTY).unwrap());
+        assert!(!sync.get_dirty_flag(FLAG_NEEDS_FULL_RESYNC).unwrap());
+        sync.set_dirty_flag(FLAG_NEEDS_FULL_RESYNC, true).unwrap();
+        assert!(sync.get_dirty_flag(FLAG_NEEDS_FULL_RESYNC).unwrap());
+        sync.set_dirty_flag(FLAG_NEEDS_FULL_RESYNC, false).unwrap();
+        assert!(!sync.get_dirty_flag(FLAG_NEEDS_FULL_RESYNC).unwrap());
     }
 
     #[test]
@@ -2157,6 +2158,7 @@ mod compaction_audit_tests {
 
 mod write_path_audit_tests {
     use super::*;
+    use purr::{ClipboardContent, LinkMetadataPayload, LinkMetadataState};
 
     #[test]
     fn save_image_emits_item_created_event() {
@@ -2209,9 +2211,12 @@ mod write_path_audit_tests {
         store
             .update_link_metadata(
                 id,
-                Some("Example".to_string()),
-                Some("Description".to_string()),
-                None,
+                LinkMetadataState::Loaded {
+                    payload: LinkMetadataPayload::TitleOnly {
+                        title: "Example".to_string(),
+                        description: Some("Description".to_string()),
+                    },
+                },
             )
             .unwrap();
 
@@ -2221,6 +2226,70 @@ mod write_path_audit_tests {
             .filter(|e| e.payload_type == "link_metadata_updated")
             .collect();
         assert_eq!(meta_events.len(), 1);
+    }
+
+    #[test]
+    fn image_only_link_survives_rebuild_and_sync_and_can_be_cleared() {
+        let (store, _dir) = test_store();
+        let (peer, _peer_dir) = test_store();
+        let url = "https://example.com/image-only";
+        let id = store.save_text(url.into(), None, None).unwrap();
+        let image = LinkMetadataState::Loaded {
+            payload: LinkMetadataPayload::ImageOnly {
+                image_data: vec![1, 2, 3],
+                description: Some("Preview".to_string()),
+            },
+        };
+        for state in [image, LinkMetadataState::Failed, LinkMetadataState::Pending] {
+            store
+                .update_link_metadata(id.clone(), state.clone())
+                .unwrap();
+            let events = store.pending_local_events().unwrap();
+            store
+                .mark_events_uploaded(events.iter().map(|event| event.event_id.clone()).collect())
+                .unwrap();
+            peer.apply_remote_batch(events, vec![]).unwrap();
+            let expected = ClipboardContent::Link {
+                url: url.into(),
+                metadata_state: state,
+            };
+            for device in [&store, &peer] {
+                device.rebuild_index().unwrap();
+                assert_eq!(
+                    device.fetch_by_ids(vec![id.clone()]).unwrap()[0].content,
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_link_update_rolls_back_thumbnail_and_emits_no_event() {
+        let (store, dir) = test_store();
+        let id = store
+            .save_text("https://example.com".into(), None, None)
+            .unwrap();
+        let db = store_db(&dir);
+        let conn = db.pool().unwrap().get().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_link BEFORE UPDATE ON link_items
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+        let image = LinkMetadataState::Loaded {
+            payload: LinkMetadataPayload::ImageOnly {
+                image_data: vec![1],
+                description: None,
+            },
+        };
+        assert!(store.update_link_metadata(id, image).is_err());
+        assert_eq!(store.pending_local_events().unwrap().len(), 1);
+        let has_thumbnail: bool = conn
+            .query_row("SELECT thumbnail IS NOT NULL FROM items", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(!has_thumbnail);
     }
 
     #[test]
@@ -2468,6 +2537,9 @@ mod replay_audit_tests {
             .iter()
             .any(|item| item.item_id == "remote-item" && item.text_content() == "remote truth"));
 
+        // The live survivor is uploaded as a checkpoint rather than
+        // replaying its queued create/bookmark events a second time.
+        assert!(store.pending_local_events().unwrap().is_empty());
         let pending_snapshots = store.pending_snapshot_records().unwrap();
         assert_eq!(pending_snapshots.len(), 1);
         assert_eq!(pending_snapshots[0].item_id, local_id);
@@ -2833,7 +2905,7 @@ mod replay_audit_tests {
     }
 
     #[test]
-    fn full_index_rebuild_queue_replacement_installs_reset_upserts_and_dirty_flag() {
+    fn full_index_rebuild_queue_replacement_installs_reset_upserts_and_reports_work() {
         let (store, dir) = test_store();
         store
             .save_text("full rebuild live one".to_string(), None, None)
@@ -2845,7 +2917,6 @@ mod replay_audit_tests {
         let db = store_db(&dir);
         let sync = SyncStore::new(&db.pool().unwrap());
         sync.enqueue_index_delete("stale-index-repair").unwrap();
-        sync.set_dirty_flag(FLAG_INDEX_DIRTY, false).unwrap();
 
         assert_eq!(store.enqueue_full_index_rebuild().unwrap(), 2);
 
@@ -2870,7 +2941,12 @@ mod replay_audit_tests {
         live_item_ids.sort();
 
         assert_eq!(queued_item_ids, live_item_ids);
-        assert!(sync.get_dirty_flag(FLAG_INDEX_DIRTY).unwrap());
+        assert!(
+            store
+                .get_sync_device_state("device-A".into())
+                .unwrap()
+                .index_dirty
+        );
     }
 
     #[test]
@@ -2878,7 +2954,6 @@ mod replay_audit_tests {
         let db = test_db();
         let sync = SyncStore::new(&db.pool().unwrap());
         sync.enqueue_index_delete("stale-index-repair").unwrap();
-        sync.set_dirty_flag(FLAG_INDEX_DIRTY, true).unwrap();
 
         {
             let conn = db.pool().unwrap().get().unwrap();
@@ -2910,7 +2985,6 @@ mod replay_audit_tests {
                 item_id: "stale-index-repair".to_string(),
             }]
         );
-        assert!(sync.get_dirty_flag(FLAG_INDEX_DIRTY).unwrap());
     }
 
     #[test]
@@ -3348,6 +3422,247 @@ mod replay_audit_tests {
         assert_eq!(pending_events.len(), 1);
         assert_eq!(pending_events[0].item_id, forked_item.item_id);
         assert_eq!(pending_events[0].payload_type, "item_created");
+    }
+
+    #[test]
+    fn local_echo_cannot_fork_an_edit_or_restore_a_deleted_clip() {
+        let (store, dir) = test_store();
+        let id = store.save_text("original".into(), None, None).unwrap();
+        let create = store.pending_local_events().unwrap().pop().unwrap();
+        store
+            .mark_events_uploaded(vec![create.event_id.clone()])
+            .unwrap();
+        store.update_text_item(id.clone(), "edited".into()).unwrap();
+        let edit = store.pending_local_events().unwrap().pop().unwrap();
+        store
+            .mark_events_uploaded(vec![edit.event_id.clone()])
+            .unwrap();
+
+        // Existing installs have local event rows but no sync_dedup entries
+        // for them. A change in the device ID must not invalidate that proof.
+        let db = store_db(&dir);
+        let sync = SyncStore::new(&db.pool().unwrap());
+        sync.clear_dedup().unwrap();
+        store.set_sync_device_id("new-device-id".into());
+        store
+            .apply_remote_batch(vec![edit.clone()], vec![])
+            .unwrap();
+        let items = db.fetch_all_items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text_content(), "edited");
+        assert!(
+            !sync.has_index_work().unwrap(),
+            "an echo must not reindex the clip"
+        );
+        assert!(store.pending_local_events().unwrap().is_empty());
+
+        store.delete_item(id).unwrap();
+        store
+            .apply_remote_batch(vec![create.clone(), edit], vec![])
+            .unwrap();
+        assert_eq!(db.count_items().unwrap(), 0);
+        let resync = store.full_resync_with_tail(vec![], vec![create]).unwrap();
+        assert_eq!(resync.tail_events_ignored, 1);
+        assert_eq!(resync.tail_events_forked, 0);
+        assert_eq!(db.count_items().unwrap(), 0);
+        assert_eq!(
+            store.pending_local_events().unwrap()[0].payload_type,
+            "item_deleted"
+        );
+    }
+
+    #[test]
+    fn failed_remote_projection_leaves_no_dedup_marker_and_can_retry() {
+        let db = test_db();
+        let pool = db.pool().unwrap();
+        let sync = SyncStore::new(&pool);
+        let create = ItemEvent::new_local(
+            "retry".into(),
+            "A",
+            ItemEventPayload::ItemCreated {
+                snapshot: text_snapshot("retry after failure"),
+            },
+        );
+        pool.get()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_projection BEFORE INSERT ON sync_projection
+             BEGIN SELECT RAISE(ABORT, 'interrupted projection'); END;",
+            )
+            .unwrap();
+        let error = replay::apply_remote_event(&pool, &create).unwrap_err();
+        assert!(error.to_string().contains("interrupted projection"));
+        assert!(!sync.is_event_applied(&create.event_id).unwrap());
+        assert_eq!(sync.count_uncompacted_events(&create.item_id).unwrap(), 0);
+        assert!(sync.fetch_snapshot(&create.item_id).unwrap().is_none());
+
+        pool.get()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_projection")
+            .unwrap();
+        assert!(matches!(
+            replay::apply_remote_event(&pool, &create).unwrap(),
+            ApplyResult::Applied(_)
+        ));
+        assert!(sync.is_event_applied(&create.event_id).unwrap());
+    }
+
+    #[test]
+    fn checkpoint_suppresses_its_exact_edit_but_preserves_a_concurrent_edit() {
+        let id = "concurrent".to_string();
+        let mut edit = ItemEvent::new_local(
+            id.clone(),
+            "A",
+            ItemEventPayload::TextEdited {
+                new_text: "edited by A".into(),
+                base_content_version: 1,
+            },
+        );
+        edit.event_id = "z".into();
+        let mut concurrent = edit.clone();
+        concurrent.origin_device_id = "B".into();
+        concurrent.event_id = "a".into(); // Same second, sorts before A's UUID.
+        concurrent.payload = ItemEventPayload::TextEdited {
+            new_text: "edited by B".into(),
+            base_content_version: 1,
+        };
+        let checkpoint = ItemSnapshot::compacted(
+            id,
+            1,
+            edit.event_id.clone(),
+            live_aggregate(
+                text_snapshot("edited by A"),
+                VersionVector {
+                    content: 2,
+                    ..default_versions()
+                },
+            ),
+        );
+
+        let (store, dir) = test_store();
+        store
+            .apply_remote_batch(
+                vec![event_record(&edit)],
+                vec![snapshot_record(&checkpoint)],
+            )
+            .unwrap();
+        let db = store_db(&dir);
+        assert_eq!(db.count_items().unwrap(), 1);
+        let result = store
+            .apply_remote_batch(vec![event_record(&concurrent), event_record(&edit)], vec![])
+            .unwrap();
+        assert!(matches!(
+            result,
+            purr::interface::SyncDownloadBatchOutcome::Applied {
+                events_applied: 1,
+                snapshots_applied: 0
+            }
+        ));
+        let items = db.fetch_all_items().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().any(|i| i.text_content() == "edited by A"));
+        assert!(items.iter().any(|i| i.text_content() == "edited by B"));
+
+        let fresh = test_db();
+        let result =
+            replay::full_resync(&fresh.pool().unwrap(), &[checkpoint], &[edit, concurrent])
+                .unwrap();
+        assert_eq!(result.tail_events_ignored, 1);
+        assert_eq!(result.tail_events_forked, 1);
+        assert_eq!(
+            result.fork_plans[0].1.forked_snapshot.content_text,
+            "edited by B"
+        );
+    }
+
+    #[test]
+    fn full_resync_reapplies_a_local_edit_when_the_remote_base_lacks_it() {
+        let (store, dir) = test_store();
+        let id = store.save_text("before".into(), None, None).unwrap();
+        let old_snapshot = store.pending_snapshot_records().unwrap().pop().unwrap();
+        store.update_text_item(id, "after".into()).unwrap();
+        let tail = store.pending_local_events().unwrap();
+        let result = store
+            .full_resync_with_tail(vec![old_snapshot], tail)
+            .unwrap();
+        assert_eq!(result.tail_events_applied, 1);
+        assert_eq!(result.tail_events_forked, 0);
+        let items = store_db(&dir).fetch_all_items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text_content(), "after");
+    }
+
+    #[test]
+    fn stale_edit_matching_checkpoint_text_needs_no_fork_after_a_bookmark() {
+        let db = test_db();
+        let edit = ItemEvent::new_local(
+            "bookmarked".into(),
+            "A",
+            ItemEventPayload::TextEdited {
+                new_text: "already in the snapshot".into(),
+                base_content_version: 1,
+            },
+        );
+        let mut text = text_snapshot("already in the snapshot");
+        text.is_bookmarked = true;
+        let checkpoint = ItemSnapshot::compacted(
+            edit.item_id.clone(),
+            2,
+            "later-bookmark-event".into(),
+            live_aggregate(
+                text,
+                VersionVector {
+                    content: 2,
+                    bookmark: 1,
+                    ..default_versions()
+                },
+            ),
+        );
+        let result = replay::full_resync(&db.pool().unwrap(), &[checkpoint], &[edit]).unwrap();
+        assert_eq!(result.tail_events_ignored, 1);
+        assert_eq!(result.tail_events_forked, 0);
+    }
+
+    #[test]
+    fn checkpoint_covers_a_previously_deferred_edit_and_its_redelivery() {
+        let db = test_db();
+        let pool = db.pool().unwrap();
+        let edit = ItemEvent::new_local(
+            "deferred".into(),
+            "A",
+            ItemEventPayload::TextEdited {
+                new_text: "edited".into(),
+                base_content_version: 1,
+            },
+        );
+        assert!(matches!(
+            replay::apply_remote_event(&pool, &edit).unwrap(),
+            ApplyResult::Deferred(_)
+        ));
+        let checkpoint = ItemSnapshot::compacted(
+            edit.item_id.clone(),
+            1,
+            edit.event_id.clone(),
+            live_aggregate(
+                text_snapshot("edited"),
+                VersionVector {
+                    content: 2,
+                    ..default_versions()
+                },
+            ),
+        );
+        replay::apply_remote_snapshots(&pool, &[checkpoint]).unwrap();
+        let bookmark = ItemEvent::new_local(
+            edit.item_id.clone(),
+            "A",
+            ItemEventPayload::BookmarkSet {
+                base_bookmark_version: 0,
+            },
+        );
+        let batch = replay::apply_remote_event_batch(&pool, &[bookmark, edit]).unwrap();
+        assert_eq!(batch.events_applied, 1);
+        assert_eq!(batch.events_forked, 0);
+        assert_eq!(SyncStore::new(&pool).count_deferred_events().unwrap(), 0);
     }
 
     #[test]

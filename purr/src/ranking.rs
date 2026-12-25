@@ -611,8 +611,8 @@ struct ExactnessSignals {
 #[derive(Debug, Clone, Copy)]
 struct QualitySignals {
     query_word_count: usize,
-    total_query_weight: u16,
-    words_matched_weight: u16,
+    total_query_weight: u64,
+    words_matched_weight: u64,
     prefix_preference_score: u8,
     exactness: ExactnessSignals,
     match_class_score: u8,
@@ -794,17 +794,22 @@ fn compute_match_span_stats(word_matches: &[WordMatch]) -> Option<MatchSpanStats
     })
 }
 
-fn total_query_weight(word_matches: &[WordMatch]) -> u16 {
-    word_matches.iter().map(|m| m.query_weight).sum()
+// A single long term can fill a u16. Widen each weight before summing
+// so partial matches keep their correct share of the query.
+fn total_query_weight(word_matches: &[WordMatch]) -> u64 {
+    word_matches.iter().map(|m| u64::from(m.query_weight)).sum()
 }
 
-fn words_matched_weight(word_matches: &[WordMatch]) -> u16 {
-    word_matches.iter().map(|m| m.matched_weight()).sum()
+fn words_matched_weight(word_matches: &[WordMatch]) -> u64 {
+    word_matches
+        .iter()
+        .map(|m| u64::from(m.matched_weight()))
+        .sum()
 }
 
 fn build_quality_signals(
     word_matches: &[WordMatch],
-    total_query_weight: u16,
+    total_query_weight: u64,
     prefix_preference_score: u8,
     exactness: ExactnessSignals,
 ) -> QualitySignals {
@@ -931,7 +936,7 @@ fn compute_document_quality_signals_with_perf(
 
 fn compute_alignment_quality_signals(
     word_matches: &[WordMatch],
-    total_query_weight: u16,
+    total_query_weight: u64,
 ) -> QualitySignals {
     build_quality_signals(
         word_matches,
@@ -942,18 +947,18 @@ fn compute_alignment_quality_signals(
 }
 
 fn compute_match_class_score(word_matches: &[WordMatch]) -> u8 {
-    let mut total_weight = 0u32;
-    let mut weighted_sum = 0u32;
+    let mut total_weight = 0u64;
+    let mut weighted_sum = 0u64;
     let mut worst: Option<u8> = None;
 
     for word_match in word_matches
         .iter()
         .filter(|m| !matches!(m.state, WordMatchState::Unmatched))
     {
-        let weight = word_match.query_weight.max(1) as u32;
+        let weight = u64::from(word_match.query_weight.max(1));
         let score = word_match.match_class_score();
         total_weight += weight;
-        weighted_sum += weight * score as u32;
+        weighted_sum += weight * u64::from(score);
         worst = Some(match worst {
             Some(current) => current.min(score),
             None => score,
@@ -1111,7 +1116,8 @@ fn match_query_words_with_perf(
 
 fn base_match_weight(qw: &str) -> u16 {
     if is_word_token(qw) {
-        (qw.len() as u16).saturating_mul(qw.len() as u16)
+        let bytes = u16::try_from(qw.len()).unwrap_or(u16::MAX);
+        bytes.saturating_mul(bytes)
     } else {
         0
     }
@@ -2180,6 +2186,28 @@ mod tests {
             compute_recency_bucket(now - (last_quarter + 1), now),
             RecencyBucket::Stale
         );
+    }
+
+    #[test]
+    fn long_query_terms_preserve_full_and_partial_coverage() {
+        let first = "a".repeat(200);
+        let query = format!("{first} {}", "b".repeat(200));
+        let full = score_raw_query(&query, &query, 0, 0);
+        let partial = score_raw_query(&first, &query, 0, 0);
+        assert_eq!(full.quality_detail.coverage, CoverageBand::Full);
+        assert_eq!(partial.quality_detail.coverage, CoverageBand::Weak);
+    }
+
+    #[test]
+    fn match_class_average_handles_large_weighted_sums() {
+        let word = "a".repeat(256);
+        let matched = wm_exact(&word, 0);
+        let matches = vec![matched; 300];
+        assert_eq!(
+            compute_match_class_score(&matches),
+            matched.match_class_score()
+        );
+        assert_eq!(base_match_weight(&"x".repeat(65_536)), u16::MAX);
     }
 
     #[test]

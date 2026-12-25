@@ -17,6 +17,7 @@ final class BrowserEditingTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -123,6 +124,7 @@ final class BrowserEditingTests: XCTestCase {
         ))
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -225,6 +227,7 @@ final class BrowserEditingTests: XCTestCase {
         var didSelect = false
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in didSelect = true },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -346,6 +349,86 @@ final class BrowserEditingTests: XCTestCase {
         }
     }
 
+    func testSaveAfterPendingDeleteIsJoinedDuringSuspension() async {
+        let client = MockBrowserStoreClient()
+        let viewModel = await makeLoadedTextViewModel(client: client, onSelect: { _, _ in })
+        viewModel.deleteItem(itemId: "other")
+        editText("saved after delete", in: viewModel)
+        viewModel.commitCurrentEdit()
+
+        guard case let .awaiting(writes) = viewModel.prepareForSuspension() else {
+            return XCTFail("Expected suspension to wait for both writes")
+        }
+        await writes.value
+        XCTAssertEqual(client.deletedItemIds, ["other"])
+        XCTAssertEqual(client.updatedTexts.first?.text, "saved after delete")
+        XCTAssertEqual(viewModel.editSession, .inactive)
+        XCTAssertEqual(client.startedSearchRequests.count, 1)
+    }
+
+    func testSuspensionPreservesDirtyDraftWhenSameBrowserResumes() async {
+        let client = MockBrowserStoreClient()
+        let viewModel = await makeLoadedTextViewModel(client: client, onSelect: { _, _ in })
+        editText("unsaved", in: viewModel)
+        viewModel.prepareForSuspension()
+
+        client.enqueueSearchResponse(BrowserSearchResponse(
+            request: SearchRequest(text: "", filter: .all),
+            items: [makeMatch(id: "1", excerpt: "original text")],
+            firstItem: makeItem(id: "1", text: "original text"),
+            totalCount: 1
+        ))
+        viewModel.handlePanelVisibilityChange(true)
+        let resumed = await settle {
+            if case .loaded = viewModel.contentState { return true }
+            return false
+        }
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(viewModel.editSession, .dirty(itemId: "1", draft: "unsaved"))
+        XCTAssertTrue(client.updatedTexts.isEmpty)
+    }
+
+    func testSuspensionWaitsForSaveWithoutPastingOrRestartingSearch() async {
+        let client = MockBrowserStoreClient()
+        client.defersTextUpdates = true
+        var didSelect = false
+        let viewModel = await makeLoadedTextViewModel(client: client, onSelect: { _, _ in didSelect = true })
+        editText("edited", in: viewModel)
+        viewModel.confirmSelection()
+        guard case let .awaiting(save) = viewModel.prepareForSuspension() else {
+            return XCTFail("Expected suspension to wait for persistence")
+        }
+        client.resumeTextUpdate(with: .success(()))
+        await save.value
+        XCTAssertEqual(client.updatedTexts.first?.text, "edited")
+        XCTAssertFalse(didSelect)
+        XCTAssertEqual(client.startedSearchRequests.count, 1)
+        XCTAssertEqual(viewModel.editSession, .inactive)
+        guard case .suspended = viewModel.contentState else {
+            return XCTFail("Save completion must leave the browser suspended")
+        }
+    }
+
+    func testFailedSaveDoesNotReinstateExplicitlyDiscardedDraft() async {
+        let client = MockBrowserStoreClient()
+        client.defersTextUpdates = true
+        let viewModel = await makeLoadedTextViewModel(client: client, onSelect: { _, _ in })
+        editText("discard me", in: viewModel)
+        viewModel.commitCurrentEdit()
+        viewModel.discardCurrentEdit()
+        client.resumeTextUpdate(with: .failure(.databaseOperationFailed(
+            operation: "update text",
+            underlying: NSError(domain: "BrowserEditingTests", code: 3)
+        )))
+        let failed = await settle {
+            if case .failed = viewModel.mutationState { return true }
+            return false
+        }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(viewModel.editSession, .inactive)
+        XCTAssertEqual(viewModel.selectedItem?.content, .text(value: "original text"))
+    }
+
     func testDisplayResetCancelsPendingSaveAndPasteCompletionButPersistsEdit() async {
         let client = MockBrowserStoreClient()
         var didSelect = false
@@ -398,6 +481,7 @@ final class BrowserEditingTests: XCTestCase {
         ))
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -440,6 +524,7 @@ final class BrowserEditingTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -467,6 +552,7 @@ final class BrowserEditingTests: XCTestCase {
         let client = MockBrowserStoreClient()
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -491,6 +577,7 @@ final class BrowserEditingTests: XCTestCase {
     func testNonTextContentCannotCreateAnEditSession() {
         let viewModel = BrowserViewModel(
             client: MockBrowserStoreClient(),
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -508,6 +595,7 @@ final class BrowserEditingTests: XCTestCase {
     func testDraftDoesNotChangeNonTextEffectiveContent() {
         let viewModel = BrowserViewModel(
             client: MockBrowserStoreClient(),
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -535,6 +623,7 @@ final class BrowserEditingTests: XCTestCase {
         ))
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -565,6 +654,7 @@ final class BrowserEditingTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -589,6 +679,7 @@ final class BrowserEditingTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -615,6 +706,7 @@ final class BrowserEditingTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -650,6 +742,7 @@ final class BrowserEditingTests: XCTestCase {
         var didCopyAnotherItem = false
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in didCopyAnotherItem = true },
             onDismiss: {}
@@ -700,6 +793,7 @@ final class BrowserEditingTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -750,6 +844,7 @@ final class BrowserEditingTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -786,6 +881,7 @@ final class BrowserEditingTests: XCTestCase {
         ))
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: onSelect,
             onCopyOnly: { _, _ in },
             onDismiss: {},

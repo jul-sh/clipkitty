@@ -51,30 +51,24 @@ private enum ShareImageInspector {
     private static let maximumPixelDimension: UInt64 = 32768
     private static let maximumPixelCount: UInt64 = 64 * 1024 * 1024
 
+    private static let worker = BoundedWorkQueue(
+        label: "com.clipkitty.share-image",
+        maxConcurrent: 1,
+        qos: .userInitiated
+    )
+
     static func analyzeCancellable(_ data: Data) async -> ShareImageAnalysis? {
-        let operation = ShareAsyncOperation<ShareImageAnalysis>()
-        let worker = Task.detached(priority: .userInitiated) {
-            guard !Task.isCancelled else {
-                operation.finish(nil)
-                return
-            }
-            operation.finish(analyze(data))
-        }
-        return await withTaskCancellationHandler {
-            await operation.value()
-        } onCancel: {
-            worker.cancel()
-            operation.cancel()
+        await worker.run { cancellation in
+            try analyze(data, cancellation: cancellation)
         }
     }
 
-    private static func analyze(_ data: Data) -> ShareImageAnalysis? {
-        guard !Task.isCancelled,
-              !data.isEmpty,
+    private static func analyze(_ data: Data, cancellation: WorkCancellation) throws -> ShareImageAnalysis? {
+        guard !data.isEmpty,
               data.count <= PendingShareQueue.Limits.maximumImageByteCount
         else { return nil }
 
-        return autoreleasepool {
+        return try autoreleasepool {
             let sourceOptions: [CFString: Any] = [
                 kCGImageSourceShouldCache: false,
             ]
@@ -92,12 +86,12 @@ private enum ShareImageInspector {
                 ) as? [CFString: Any],
                 let width = pixelDimension(properties[kCGImagePropertyPixelWidth]),
                 let height = pixelDimension(properties[kCGImagePropertyPixelHeight]),
-                !Task.isCancelled,
                 width <= maximumPixelDimension,
                 height <= maximumPixelDimension,
                 width <= maximumPixelCount / height
             else { return nil }
 
+            try cancellation.checkCancellation()
             let thumbnailOptions: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
@@ -111,11 +105,10 @@ private enum ShareImageInspector {
                 thumbnailOptions as CFDictionary
             ),
                 thumbnail.width > 0,
-                thumbnail.height > 0,
-                !Task.isCancelled,
-                let thumbnailData = encodeJPEG(thumbnail),
-                !Task.isCancelled
+                thumbnail.height > 0
             else { return nil }
+            try cancellation.checkCancellation()
+            guard let thumbnailData = encodeJPEG(thumbnail) else { return nil }
 
             return ShareImageAnalysis(
                 thumbnail: thumbnailData,
@@ -155,40 +148,10 @@ private enum ShareImageInspector {
     }
 }
 
-private enum ShareFileLoadResult {
-    case content(Data)
-    case unavailable
-    case oversized
-    case failed
-}
-
-private enum ShareBoundedFileReader {
-    static func read(from url: URL, maximumByteCount: Int) -> ShareFileLoadResult {
-        guard maximumByteCount >= 0 else { return .oversized }
-        do {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            let fileSize = try handle.seekToEnd()
-            guard fileSize <= UInt64(maximumByteCount) else { return .oversized }
-            try handle.seek(toOffset: 0)
-            let readLimit = maximumByteCount == Int.max
-                ? Int.max
-                : maximumByteCount + 1
-            let data = try handle.read(upToCount: readLimit) ?? Data()
-            guard data.count <= maximumByteCount else { return .oversized }
-            return .content(data)
-        } catch {
-            return .failed
-        }
-    }
-}
-
 /// Reads one provider representation at a time with structured cancellation.
 /// A canceled task resumes immediately, cancels the provider's `Progress`, and
 /// ignores any callback that arrives after the share sheet has gone away.
 enum ShareItemProviderLoader {
-    private static let unavailableCoercionErrorCode = -1200
-
     static func load(
         from provider: NSItemProvider,
         maximumAggregateByteCount: Int
@@ -244,7 +207,7 @@ enum ShareItemProviderLoader {
             guard !Task.isCancelled else { return nil }
 
             let data: Data?
-            switch await loadFile(
+            switch await ProviderFileReader.load(
                 from: provider,
                 typeIdentifier: typeIdentifier,
                 maximumByteCount: maximumByteCount
@@ -295,7 +258,7 @@ enum ShareItemProviderLoader {
         maximumByteCount: Int
     ) async -> ShareItemPayload? {
         let typeIdentifier = UTType.plainText.identifier
-        let fileResult = await loadFile(
+        let fileResult = await ProviderFileReader.load(
             from: provider,
             typeIdentifier: typeIdentifier,
             maximumByteCount: maximumByteCount
@@ -339,39 +302,12 @@ enum ShareItemProviderLoader {
         return .text(text)
     }
 
-    private static func loadFile(
-        from provider: NSItemProvider,
-        typeIdentifier: String,
-        maximumByteCount: Int
-    ) async -> ShareFileLoadResult {
-        guard provider.hasRepresentationConforming(
-            toTypeIdentifier: typeIdentifier,
-            fileOptions: []
-        ) else { return .unavailable }
-
-        return await load { completion in
-            provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, error in
-                guard let url else {
-                    let cocoaError = error as NSError?
-                    let isUnavailable = cocoaError?.domain == NSItemProvider.errorDomain
-                        && cocoaError?.code == unavailableCoercionErrorCode
-                    completion(isUnavailable ? .unavailable : .failed)
-                    return
-                }
-                completion(ShareBoundedFileReader.read(
-                    from: url,
-                    maximumByteCount: maximumByteCount
-                ))
-            }
-        } ?? .failed
-    }
-
     private static func loadData(
         from provider: NSItemProvider,
         typeIdentifier: String,
         maximumByteCount: Int
     ) async -> Data? {
-        guard let data: Data = await load(start: { completion in
+        guard let data: Data = await withCancellableProgress({ completion in
             provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
                 completion(data)
             }
@@ -382,7 +318,7 @@ enum ShareItemProviderLoader {
     }
 
     private static func loadURLObject(from provider: NSItemProvider) async -> URL? {
-        await load { completion in
+        await withCancellableProgress { completion in
             provider.loadObject(ofClass: NSURL.self) { object, _ in
                 completion((object as? NSURL).map { $0 as URL })
             }
@@ -390,21 +326,10 @@ enum ShareItemProviderLoader {
     }
 
     private static func loadStringObject(from provider: NSItemProvider) async -> String? {
-        await load { completion in
+        await withCancellableProgress { completion in
             provider.loadObject(ofClass: NSString.self) { object, _ in
                 completion((object as? NSString).map { $0 as String })
             }
-        }
-    }
-
-    private static func load<Value>(
-        start: @escaping (@escaping (Value?) -> Void) -> Progress?
-    ) async -> Value? {
-        let operation = ShareAsyncOperation<Value>()
-        return await withTaskCancellationHandler {
-            await operation.value(start: start)
-        } onCancel: {
-            operation.cancel()
         }
     }
 }
@@ -440,109 +365,6 @@ private enum ShareQueueWriter {
             await writeTask.value
         } onCancel: {
             writeTask.cancel()
-        }
-    }
-}
-
-private final class ShareAsyncOperation<Value>: @unchecked Sendable {
-    private enum State {
-        case idle
-        case awaiting(CheckedContinuation<Value?, Never>)
-        case finished(Value?)
-        case cancelled
-    }
-
-    private let lock = NSLock()
-    private var state = State.idle
-    private var progress: Progress?
-
-    func value(
-        start: ((@escaping (Value?) -> Void) -> Progress?)? = nil
-    ) async -> Value? {
-        await withCheckedContinuation { continuation in
-            guard install(continuation) else { return }
-            guard let start else { return }
-            install(start { value in
-                self.finish(value)
-            })
-        }
-    }
-
-    func finish(_ value: Value?) {
-        let continuation: CheckedContinuation<Value?, Never>?
-        lock.lock()
-        switch state {
-        case .idle:
-            state = .finished(value)
-            continuation = nil
-        case let .awaiting(waiter):
-            state = .finished(value)
-            continuation = waiter
-        case .finished, .cancelled:
-            continuation = nil
-        }
-        lock.unlock()
-        continuation?.resume(returning: value)
-    }
-
-    func cancel() {
-        let continuation: CheckedContinuation<Value?, Never>?
-        let progress: Progress?
-        lock.lock()
-        switch state {
-        case .idle:
-            state = .cancelled
-            continuation = nil
-        case let .awaiting(waiter):
-            state = .cancelled
-            continuation = waiter
-        case .finished, .cancelled:
-            continuation = nil
-        }
-        progress = self.progress
-        lock.unlock()
-        progress?.cancel()
-        continuation?.resume(returning: nil)
-    }
-
-    private func install(_ continuation: CheckedContinuation<Value?, Never>) -> Bool {
-        let immediateValue: Value??
-        let shouldStart: Bool
-        lock.lock()
-        switch state {
-        case .idle:
-            state = .awaiting(continuation)
-            immediateValue = nil
-            shouldStart = true
-        case let .finished(value):
-            immediateValue = .some(value)
-            shouldStart = false
-        case .cancelled:
-            immediateValue = .some(nil)
-            shouldStart = false
-        case .awaiting:
-            lock.unlock()
-            preconditionFailure("share provider continuation installed twice")
-        }
-        lock.unlock()
-        if let immediateValue {
-            continuation.resume(returning: immediateValue)
-        }
-        return shouldStart
-    }
-
-    private func install(_ progress: Progress?) {
-        let shouldCancel: Bool
-        lock.lock()
-        self.progress = progress
-        if case .cancelled = state {
-            shouldCancel = true
-        } else {
-            shouldCancel = false
-        }
-        lock.unlock()
-        if shouldCancel {
-            progress?.cancel()
         }
     }
 }

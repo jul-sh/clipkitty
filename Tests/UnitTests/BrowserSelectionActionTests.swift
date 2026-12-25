@@ -6,6 +6,29 @@ import XCTest
 
 @MainActor
 final class BrowserSelectionActionTests: XCTestCase {
+    func testSupersededActionCannotPreventSuspensionCancellingReplacement() async {
+        let client = MockBrowserStoreClient()
+        let viewModel = BrowserViewModel(
+            client: client,
+            shouldGenerateLinkPreviews: { false },
+            onSelect: { _, _ in XCTFail("A cancelled action must not paste") },
+            onCopyOnly: { _, _ in },
+            onDismiss: {}
+        )
+        viewModel.confirmItem(itemId: "a")
+        guard await settle(until: { client.pendingFetchIds == ["a"] }) else {
+            return XCTFail("Expected the initial action to wait for its item")
+        }
+        viewModel.confirmItem(itemId: "b")
+        guard await settle(until: { client.pendingFetchIds == ["b"] }) else {
+            return XCTFail("Expected the replacement action to own the fetch")
+        }
+        await flushMainActor()
+        viewModel.prepareForSuspension()
+        let cancelled = await settle { client.pendingFetchIds.isEmpty }
+        XCTAssertTrue(cancelled)
+    }
+
     func testMoveSelectionNavigatesList() async {
         let client = MockBrowserStoreClient()
         client.enqueueSearchResponse(BrowserSearchResponse(
@@ -21,6 +44,7 @@ final class BrowserSelectionActionTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -55,6 +79,7 @@ final class BrowserSelectionActionTests: XCTestCase {
         var selectedContent: ClipboardContent?
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { id, content in
                 selectedId = id
                 selectedContent = content
@@ -89,6 +114,7 @@ final class BrowserSelectionActionTests: XCTestCase {
         var copiedContent: ClipboardContent?
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { id, content in
                 copiedId = id

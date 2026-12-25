@@ -276,11 +276,11 @@ struct HomeFeedView: View {
 
     private var feedPresentation: FeedPresentation {
         switch viewModel.contentState {
-        case .idle:
+        case .idle, .suspended(_, nil):
             .waiting
         case .loaded:
             filteredRows.isEmpty ? .empty : .rows
-        case .loading(_, .some, _), .failed(_, _, .some):
+        case .suspended(_, .some), .loading(_, .some, _), .failed(_, _, .some):
             // Keep the scroll view and its UIKit card hosts mounted during a
             // refresh so a context menu on a surviving card stays open.
             .rows

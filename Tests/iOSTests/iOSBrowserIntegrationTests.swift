@@ -76,6 +76,7 @@ final class iOSBrowserIntegrationTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { id, content in
                 copiedItemId = id
@@ -308,6 +309,7 @@ final class iOSBrowserIntegrationTests: XCTestCase {
         BrowserViewModel(
             client: client,
             initialFilter: initialFilter,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}

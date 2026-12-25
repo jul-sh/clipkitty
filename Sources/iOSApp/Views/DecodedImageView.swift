@@ -1,3 +1,4 @@
+import ClipKittyCore
 import Foundation
 import ImageIO
 import SwiftUI
@@ -275,217 +276,17 @@ enum DisplayImageDecoder {
     }
 }
 
-/// A process-wide admission controller for real ImageIO/UIKit decode work.
-/// Cancellation can remove queued work, but an already-running codec owns its
-/// slot until it truly returns; releasing the slot at the caller timeout would
-/// allow wedged late workers to accumulate without bound.
-final class DisplayImageDecodeLimiter: @unchecked Sendable {
-    struct Snapshot: Equatable {
-        let activeCount: Int
-        let pendingCount: Int
-        let maximumObservedActiveCount: Int
-        let cancellationMarkerCount: Int
-    }
-
-    private struct Entry {
-        let id: UUID
-        let work: @Sendable () -> Void
-    }
-
-    private let lock = NSLock()
-    private let maximumConcurrentDecodes: Int
-    private let queue: DispatchQueue
-    private var activeIDs: Set<UUID> = []
-    private var pending: [Entry] = []
-    private var cancelledBeforeSubmission: Set<UUID> = []
-    private var maximumObservedActiveCount = 0
-
-    init(
-        maximumConcurrentDecodes: Int,
-        queue: DispatchQueue = DispatchQueue(
-            label: "com.clipkitty.display-image-decode",
-            qos: .utility,
-            attributes: .concurrent
-        )
-    ) {
-        precondition(maximumConcurrentDecodes > 0)
-        self.maximumConcurrentDecodes = maximumConcurrentDecodes
-        self.queue = queue
-    }
-
-    func submit(id: UUID, work: @escaping @Sendable () -> Void) {
-        let entry = Entry(id: id, work: work)
-        var shouldStart = false
-        lock.lock()
-        if cancelledBeforeSubmission.remove(id) != nil {
-            lock.unlock()
-            return
-        }
-        if activeIDs.count < maximumConcurrentDecodes {
-            activeIDs.insert(id)
-            maximumObservedActiveCount = max(maximumObservedActiveCount, activeIDs.count)
-            shouldStart = true
-        } else {
-            pending.append(entry)
-        }
-        lock.unlock()
-
-        if shouldStart {
-            start(entry)
-        }
-    }
-
-    func cancel(id: UUID) {
-        lock.lock()
-        if let pendingIndex = pending.firstIndex(where: { $0.id == id }) {
-            pending.remove(at: pendingIndex)
-        } else if !activeIDs.contains(id) {
-            // The cancellation handler can run between continuation install
-            // and submission. Remember that race so submission becomes a no-op.
-            cancelledBeforeSubmission.insert(id)
-        }
-        lock.unlock()
-    }
-
-    /// Clears the pre-submission tombstone when the operation was already
-    /// cancelled and therefore intentionally never calls `submit`.
-    func discardCancellationMarker(id: UUID) {
-        lock.lock()
-        cancelledBeforeSubmission.remove(id)
-        lock.unlock()
-    }
-
-    func snapshot() -> Snapshot {
-        lock.lock()
-        defer { lock.unlock() }
-        return Snapshot(
-            activeCount: activeIDs.count,
-            pendingCount: pending.count,
-            maximumObservedActiveCount: maximumObservedActiveCount,
-            cancellationMarkerCount: cancelledBeforeSubmission.count
-        )
-    }
-
-    private func start(_ entry: Entry) {
-        queue.async { [self] in
-            entry.work()
-            complete(id: entry.id)
-        }
-    }
-
-    private func complete(id: UUID) {
-        var nextEntry: Entry?
-        lock.lock()
-        activeIDs.remove(id)
-        if !pending.isEmpty {
-            nextEntry = pending.removeFirst()
-            if let nextEntry {
-                activeIDs.insert(nextEntry.id)
-                maximumObservedActiveCount = max(maximumObservedActiveCount, activeIDs.count)
-            }
-        }
-        lock.unlock()
-
-        if let nextEntry {
-            start(nextEntry)
-        }
-    }
-}
-
-private final class DisplayImageDecodeOperation: @unchecked Sendable {
-    private enum State {
-        case idle
-        case awaiting(CheckedContinuation<DisplayImageDecodeResult?, Never>)
-        case finished(DisplayImageDecodeResult?)
-        case cancelled
-    }
-
-    private let lock = NSLock()
-    private var state: State = .idle
-
-    @discardableResult
-    func install(
-        _ continuation: CheckedContinuation<DisplayImageDecodeResult?, Never>
-    ) -> Bool {
-        let immediateResult: DisplayImageDecodeResult??
-        let shouldStart: Bool
-        lock.lock()
-        switch state {
-        case .idle:
-            state = .awaiting(continuation)
-            immediateResult = nil
-            shouldStart = true
-        case let .finished(result):
-            immediateResult = .some(result)
-            shouldStart = false
-        case .cancelled:
-            immediateResult = .some(nil)
-            shouldStart = false
-        case .awaiting:
-            lock.unlock()
-            preconditionFailure("display decode continuation installed more than once")
-        }
-        lock.unlock()
-        if let immediateResult {
-            continuation.resume(returning: immediateResult)
-        }
-        return shouldStart
-    }
-
-    func finish(_ result: DisplayImageDecodeResult?) {
-        let continuation: CheckedContinuation<DisplayImageDecodeResult?, Never>?
-        lock.lock()
-        switch state {
-        case .idle:
-            state = .finished(result)
-            continuation = nil
-        case let .awaiting(awaitingContinuation):
-            state = .finished(result)
-            continuation = awaitingContinuation
-        case .finished, .cancelled:
-            continuation = nil
-        }
-        lock.unlock()
-        continuation?.resume(returning: result)
-    }
-
-    @discardableResult
-    func cancel(beforeTransition: () -> Void) -> Bool {
-        let continuation: CheckedContinuation<DisplayImageDecodeResult?, Never>?
-        let didCancel: Bool
-        lock.lock()
-        switch state {
-        case .idle:
-            // Publish limiter cancellation before publishing `.cancelled`.
-            // Otherwise continuation installation can observe cancellation,
-            // discard no marker yet, and race with a later marker insertion.
-            beforeTransition()
-            state = .cancelled
-            continuation = nil
-            didCancel = true
-        case let .awaiting(awaitingContinuation):
-            beforeTransition()
-            state = .cancelled
-            continuation = awaitingContinuation
-            didCancel = true
-        case .finished, .cancelled:
-            continuation = nil
-            didCancel = false
-        }
-        lock.unlock()
-        continuation?.resume(returning: nil)
-        return didCancel
-    }
-}
-
 enum DisplayImageDecodeCoordinator {
-    static let processWideLimiter = DisplayImageDecodeLimiter(maximumConcurrentDecodes: 2)
+    static let processWideLimiter = BoundedWorkQueue(
+        label: "com.clipkitty.display-image-decode",
+        maxConcurrent: 2
+    )
 
     nonisolated static func decode(
         _ data: Data,
         policy: DisplayImageDecodePolicy = .standard,
         timeout: TimeInterval = 60,
-        limiter: DisplayImageDecodeLimiter = processWideLimiter
+        limiter: BoundedWorkQueue = processWideLimiter
     ) async -> DisplayImageDecodeResult? {
         await run(timeout: timeout, limiter: limiter) {
             DisplayImageDecoder.decode(data, policy: policy)
@@ -496,33 +297,10 @@ enum DisplayImageDecodeCoordinator {
     /// directly testable without constructing a deliberately wedged codec.
     nonisolated static func run(
         timeout: TimeInterval,
-        limiter: DisplayImageDecodeLimiter,
+        limiter: BoundedWorkQueue,
         work: @escaping @Sendable () -> DisplayImageDecodeResult?
     ) async -> DisplayImageDecodeResult? {
-        let id = UUID()
-        let operation = DisplayImageDecodeOperation()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                guard operation.install(continuation) else {
-                    limiter.discardCancellationMarker(id: id)
-                    return
-                }
-                limiter.submit(id: id) {
-                    operation.finish(work())
-                }
-                DispatchQueue.global(qos: .utility).asyncAfter(
-                    deadline: .now() + max(0, timeout)
-                ) {
-                    operation.cancel {
-                        limiter.cancel(id: id)
-                    }
-                }
-            }
-        } onCancel: {
-            operation.cancel {
-                limiter.cancel(id: id)
-            }
-        }
+        await limiter.run(timeout: timeout) { _ in work() }
     }
 }
 

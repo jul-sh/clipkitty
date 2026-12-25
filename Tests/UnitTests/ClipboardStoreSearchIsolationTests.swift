@@ -1,8 +1,10 @@
 @testable import ClipKitty
+@testable import ClipKittyContentServices
 @testable import ClipKittyMacPlatform
 import ClipKittyRust
 import ClipKittyStore
 import Foundation
+import LinkPresentation
 import XCTest
 
 /// Real-filesystem file manager that redirects Application Support to a unique
@@ -22,6 +24,57 @@ private final class TempAppSupportFileManager: FileManagerProtocol {
             return base.urls(for: directory, in: domainMask)
         }
         return [temporaryAppSupportURL]
+    }
+}
+
+final class ClipboardStoreLinkPreviewTests: TemporaryDirectoryTestCase {
+    @MainActor
+    func testStoreChecksCurrentPreviewSettingBeforeEveryFetch() async throws {
+        // A .local host is rejected before invoking the network provider.
+        // An admitted request records a failure. A disabled request must do nothing.
+        let url = "https://example.local/link"
+        let path = databasePath()
+        let id = try ClipKittyRust.ClipboardStore(dbPath: path)
+            .saveText(text: url, sourceApp: nil, sourceAppBundleId: nil)
+        var enabled = false
+        let store = ClipboardStore(
+            databaseLocation: .explicit(URL(fileURLWithPath: path)),
+            pasteboard: MockPasteboard(),
+            workspace: MockWorkspace(),
+            shouldGenerateLinkPreviews: { enabled }
+        )
+        await store.awaitReady()
+        let disabled = await store.fetchLinkMetadata(url: url, itemId: id)
+        XCTAssertNil(disabled)
+        let pending = await store.fetchItem(id: id)
+        XCTAssertEqual(pending?.content, .link(url: url, metadataState: .pending))
+
+        enabled = true
+        let attempted = await store.fetchLinkMetadata(url: url, itemId: id)
+        XCTAssertEqual(attempted?.content, .link(url: url, metadataState: .failed))
+    }
+
+    @MainActor
+    func testTransientPreviewFailureDoesNotWriteOrRetryImmediately() async throws {
+        let url = "https://example.com/transient"
+        let store = try ClipKittyRust.ClipboardStore(dbPath: databasePath())
+        let id = try store.saveText(text: url, sourceApp: nil, sourceAppBundleId: nil)
+        let initialEvents = try store.pendingLocalEvents()
+        let repository = ClipboardRepository(store: store)
+        var attempts = 0
+        let fetcher = LinkMetadataFetcher(driverFactory: {
+            LinkMetadataFetchDriver(fetch: { _ in
+                attempts += 1
+                throw URLError(.timedOut)
+            }, cancel: {})
+        })
+        let loader = PreviewLoader(repository: repository, linkMetadataFetcher: fetcher)
+        _ = await loader.refreshLinkMetadata(url: url, itemId: id)
+        _ = await loader.refreshLinkMetadata(url: url, itemId: id)
+        let item = await loader.fetchItem(id: id)
+        XCTAssertEqual(item?.content, .link(url: url, metadataState: .pending))
+        XCTAssertEqual(try store.pendingLocalEvents(), initialEvents)
+        XCTAssertEqual(attempts, 1)
     }
 }
 

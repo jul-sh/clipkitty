@@ -667,11 +667,13 @@ let configurations: [Configuration] = MacBuildVariant.allCases.map { $0.projectC
 /// Keep these lists explicit: every cross-platform source has one compile-time
 /// owner, making accidental target overlap visible during review.
 private let coreSources: SourceFilesList = [
+    "Sources/Shared/ConcurrencyPrimitives.swift",
     "Sources/Shared/DatabasePath.swift",
     "Sources/Shared/ErrorHandling.swift",
     "Sources/Shared/FontPreferences.swift",
     "Sources/Shared/NotificationTypes.swift",
     "Sources/Shared/PendingShareQueue.swift",
+    "Sources/Shared/ProviderFileReader.swift",
     "Sources/Shared/StorageBar.swift",
     "Sources/Shared/StorageLimitScale.swift",
     "Sources/Shared/Utilities.swift",

@@ -28,7 +28,7 @@ pub struct StoredItem {
     pub timestamp_unix: i64,
     pub source_app: Option<String>,
     pub source_app_bundle_id: Option<String>,
-    /// Thumbnail for images and links (small preview, stored in items.thumbnail)
+    /// Image thumbnail. A link's thumbnail moves into its payload during hydration.
     pub thumbnail: Option<Vec<u8>>,
     /// Parsed color RGBA for color content (stored for quick display)
     pub color_rgba: Option<u32>,
@@ -200,6 +200,15 @@ impl StoredItem {
         self.content.icon_type()
     }
 
+    /// A link's image lives in its typed payload. Only the SQLite/transport
+    /// representation stores it in the same column as an image thumbnail.
+    pub(crate) fn thumbnail_bytes(&self) -> Option<&[u8]> {
+        match &self.content {
+            ClipboardContent::Link { metadata_state, .. } => metadata_state.as_database_fields().2,
+            _ => self.thumbnail.as_deref(),
+        }
+    }
+
     /// Get the ItemIcon for display
     pub fn item_icon(&self) -> ItemIcon {
         ItemIcon::from_database(
@@ -319,49 +328,55 @@ mod tests {
 
     #[test]
     fn test_link_metadata_state_database_roundtrip() {
-        // Pending
-        let pending = LinkMetadataState::Pending;
-        let (title, desc, img) = pending.to_database_fields();
-        assert_eq!(
-            LinkMetadataState::from_database(title.as_deref(), desc.as_deref(), img).unwrap(),
-            pending
-        );
-
-        // Failed
-        let failed = LinkMetadataState::Failed;
-        let (title, desc, img) = failed.to_database_fields();
-        assert_eq!(
-            LinkMetadataState::from_database(title.as_deref(), desc.as_deref(), img).unwrap(),
-            failed
-        );
-
-        // Loaded
-        let loaded = LinkMetadataState::Loaded {
-            payload: LinkMetadataPayload::TitleAndImage {
-                title: "Test Title".to_string(),
-                description: Some("Test Description".to_string()),
-                image_data: vec![1, 2, 3],
+        use LinkMetadataPayload::*;
+        use LinkMetadataState::*;
+        for state in [
+            Pending,
+            Failed,
+            Loaded {
+                payload: TitleAndImage {
+                    title: "Test Title".into(),
+                    description: Some("Test Description".into()),
+                    image_data: vec![1, 2, 3],
+                },
             },
-        };
-        let (title, desc, img) = loaded.to_database_fields();
-        assert_eq!(
-            LinkMetadataState::from_database(title.as_deref(), desc.as_deref(), img).unwrap(),
-            loaded
-        );
+            Loaded {
+                payload: ImageOnly {
+                    image_data: vec![4, 5, 6],
+                    description: Some("Image only".into()),
+                },
+            },
+            Loaded {
+                payload: TitleOnly {
+                    title: "Title".into(),
+                    description: None,
+                },
+            },
+        ] {
+            let (title, description, image) = state.as_database_fields();
+            let restored =
+                LinkMetadataState::from_database(title, description, image.map(<[u8]>::to_vec));
+            assert_eq!(restored.unwrap(), state);
+        }
     }
 
     #[test]
-    fn test_link_metadata_state_image_only_roundtrip() {
-        let loaded = LinkMetadataState::Loaded {
-            payload: LinkMetadataPayload::ImageOnly {
-                image_data: vec![4, 5, 6],
-                description: Some("Image only".to_string()),
+    fn blank_titles_are_never_written_as_failures_with_images() {
+        let state = LinkMetadataState::Loaded {
+            payload: LinkMetadataPayload::TitleAndImage {
+                title: "  ".into(),
+                description: Some("  Caption  ".into()),
+                image_data: vec![1, 2, 3],
             },
         };
-        let (title, desc, img) = loaded.to_database_fields();
         assert_eq!(
-            LinkMetadataState::from_database(title.as_deref(), desc.as_deref(), img).unwrap(),
-            loaded
+            state.normalized(),
+            LinkMetadataState::Loaded {
+                payload: LinkMetadataPayload::ImageOnly {
+                    description: Some("Caption".into()),
+                    image_data: vec![1, 2, 3],
+                },
+            }
         );
     }
 

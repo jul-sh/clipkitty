@@ -4,9 +4,9 @@
 //! Uses r2d2 connection pooling to allow concurrent reads without mutex blocking.
 
 use crate::interface::{
-    BaselineExcerpt, ClipboardContent, ClipboardItem, ContentTypeFilter, FileEntry,
-    FilePreviewSnapshot, FileStatus, FileTextPreviewSnapshot, ItemIcon, ItemMatch, ItemMetadata,
-    ItemTag, LinkMetadataState, ListPresentationProfile, TransferFetchRejection,
+    BaselineExcerpt, ClipboardContent, ClipboardItem, FileEntry, FilePreviewSnapshot, FileStatus,
+    FileTextPreviewSnapshot, ItemIcon, ItemMatch, ItemMetadata, ItemQueryFilter, ItemTag,
+    LinkMetadataState, ListPresentationProfile, TransferFetchRejection,
 };
 use crate::models::StoredItem;
 use crate::search::{generate_preview_for_profile, SNIPPET_CONTEXT_CHARS};
@@ -43,7 +43,6 @@ pub enum DatabaseError {
 
 pub type DatabaseResult<T> = Result<T, DatabaseError>;
 
-#[cfg(feature = "sync")]
 impl From<purr_sync::SyncError> for DatabaseError {
     fn from(e: purr_sync::SyncError) -> Self {
         match e {
@@ -200,6 +199,47 @@ fn hydrate_item_metadata_tags<'a>(
         item.tags = tags_by_id.get(&item.item_id).cloned().unwrap_or_default();
     }
     Ok(())
+}
+
+/// Construct predicates and bind their parameters together. The first
+/// predicate always starts a WHERE clause, including a tag-only filter.
+#[derive(Default)]
+struct ItemPredicates {
+    sql: String,
+    params: Vec<rusqlite::types::Value>,
+}
+
+impl ItemPredicates {
+    fn new(filter: ItemQueryFilter) -> Self {
+        let mut predicates = Self::default();
+        match filter {
+            ItemQueryFilter::All => {}
+            ItemQueryFilter::Tagged { tag } => predicates.push(
+                "id IN (SELECT itemId FROM item_tags WHERE tag = ?)",
+                [tag.database_str().to_owned().into()],
+            ),
+            ItemQueryFilter::ContentType { content_type } => {
+                if let Some(types) = content_type.database_types() {
+                    let placeholders = vec!["?"; types.len()].join(",");
+                    predicates.push(
+                        &format!("contentType IN ({placeholders})"),
+                        types.iter().map(|t| t.to_string().into()),
+                    );
+                }
+            }
+        }
+        predicates
+    }
+
+    fn push(&mut self, clause: &str, params: impl IntoIterator<Item = rusqlite::types::Value>) {
+        self.sql.push_str(if self.sql.is_empty() {
+            "WHERE "
+        } else {
+            " AND "
+        });
+        self.sql.push_str(clause);
+        self.params.extend(params);
+    }
 }
 
 const DB_TIMESTAMP_SECONDS: &[BorrowedFormatItem<'_>] =
@@ -400,7 +440,7 @@ fn enforce_non_null_item_ids(conn: &rusqlite::Connection) -> DatabaseResult<()> 
 
 /// The schema version this build expects. Bump it and append a step to
 /// [`MIGRATIONS`] whenever the on-disk shape or stored data has to change.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 struct Migration {
     step: fn(&rusqlite::Connection) -> DatabaseResult<()>,
@@ -411,10 +451,16 @@ struct Migration {
 }
 
 /// Ordered ladder; `MIGRATIONS[n]` upgrades `user_version` `n` to `n + 1`.
-const MIGRATIONS: [Migration; SCHEMA_VERSION as usize] = [Migration {
-    step: migrate_0_to_1_legacy_shapes,
-    self_transacted: true,
-}];
+const MIGRATIONS: [Migration; SCHEMA_VERSION as usize] = [
+    Migration {
+        step: migrate_0_to_1_legacy_shapes,
+        self_transacted: true,
+    },
+    Migration {
+        step: migrate_1_to_2_image_only_links,
+        self_transacted: false,
+    },
+];
 
 fn read_user_version(conn: &rusqlite::Connection) -> DatabaseResult<i64> {
     Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
@@ -549,6 +595,20 @@ fn migrate_0_to_1_transactional_part(conn: &rusqlite::Connection) -> DatabaseRes
     Ok(())
 }
 
+/// Old updates encoded an absent title as the failed-fetch sentinel even
+/// when the link had an image. Leave genuine failures (no image) intact.
+fn migrate_1_to_2_image_only_links(conn: &rusqlite::Connection) -> DatabaseResult<()> {
+    conn.execute(
+        "UPDATE link_items SET title = NULL
+         WHERE title = '' AND EXISTS (
+             SELECT 1 FROM items WHERE id = link_items.itemId
+             AND contentType = 'link' AND thumbnail IS NOT NULL
+         )",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Thread-safe database wrapper using connection pooling
 ///
 /// Uses r2d2 connection pool for concurrent read access.
@@ -568,6 +628,7 @@ impl Database {
         let manager = SqliteConnectionManager::file(path).with_init(|conn| {
             conn.execute_batch(
                 "
+                    PRAGMA busy_timeout=5000;
                     PRAGMA journal_mode=WAL;
                     PRAGMA synchronous=NORMAL;
                     PRAGMA foreign_keys=ON;
@@ -747,14 +808,32 @@ impl Database {
 
         // ── Sync tables (delegated to purr-sync) ──────────────────────
         #[cfg(feature = "sync")]
-        purr_sync::schema::setup_sync_schema(&conn)?;
+        {
+            purr_sync::schema::setup_sync_schema(&conn)?;
+            // Older versions could mark the index dirty without enqueuing
+            // the failed edit. Convert that signal once, before any drain.
+            let tx = conn.unchecked_transaction()?;
+            if tx.execute(
+                "DELETE FROM sync_dirty_flags WHERE flag_name = 'index_dirty' AND flag_value != 0",
+                [],
+            )? != 0
+            {
+                Self::queue_full_rebuild(&tx)?;
+            }
+            tx.commit()?;
+        }
+        #[cfg(not(feature = "sync"))]
+        purr_sync::schema::setup_index_queue(&conn)?;
 
         Ok(())
     }
 
     /// Bytes in use, excluding SQLite pages available for reuse.
     pub fn database_size(&self) -> DatabaseResult<i64> {
-        let conn = self.get_conn()?;
+        Self::database_size_on(&*self.get_conn()?)
+    }
+
+    fn database_size_on(conn: &rusqlite::Connection) -> DatabaseResult<i64> {
         Ok(conn.query_row(
             "SELECT (page_count - freelist_count) * page_size
              FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()",
@@ -814,7 +893,15 @@ impl Database {
     pub fn insert_item(&self, item: &StoredItem) -> DatabaseResult<i64> {
         let conn = self.get_conn()?;
         let tx = conn.unchecked_transaction()?;
+        let id = Self::insert_item_on(&tx, item)?;
+        tx.commit()?;
+        Ok(id)
+    }
 
+    pub(crate) fn insert_item_on(
+        tx: &rusqlite::Transaction<'_>,
+        item: &StoredItem,
+    ) -> DatabaseResult<i64> {
         let (timestamp_str, content_type, content_text) = Self::base_item_fields(item);
 
         tx.execute(
@@ -828,25 +915,23 @@ impl Database {
                 timestamp_str,
                 item.source_app,
                 item.source_app_bundle_id,
-                item.thumbnail,
+                item.thumbnail_bytes(),
                 item.color_rgba,
             ],
         )?;
         let item_id = tx.last_insert_rowid();
-        Self::write_child_rows(&tx, item_id, item)?;
+        Self::write_child_rows(tx, item_id, item)?;
 
-        tx.commit()?;
         Ok(item_id)
     }
 
     /// Replace an existing clipboard item while preserving its local row ID.
-    pub fn replace_item_preserving_id(
-        &self,
+    #[cfg(feature = "sync")]
+    pub(crate) fn replace_item_preserving_id(
+        tx: &rusqlite::Transaction<'_>,
         item_id: i64,
         item: &StoredItem,
     ) -> DatabaseResult<()> {
-        let conn = self.get_conn()?;
-        let tx = conn.unchecked_transaction()?;
         let (timestamp_str, content_type, content_text) = Self::base_item_fields(item);
 
         tx.execute(
@@ -867,7 +952,7 @@ impl Database {
                 timestamp_str,
                 item.source_app,
                 item.source_app_bundle_id,
-                item.thumbnail,
+                item.thumbnail_bytes(),
                 item.color_rgba,
                 item_id,
             ],
@@ -880,9 +965,8 @@ impl Database {
         )?;
         tx.execute("DELETE FROM link_items WHERE itemId = ?1", params![item_id])?;
         tx.execute("DELETE FROM file_items WHERE itemId = ?1", params![item_id])?;
-        Self::write_child_rows(&tx, item_id, item)?;
+        Self::write_child_rows(tx, item_id, item)?;
 
-        tx.commit()?;
         Ok(())
     }
 
@@ -921,7 +1005,7 @@ impl Database {
                 url,
                 metadata_state,
             } => {
-                let (title, description, _) = metadata_state.to_database_fields();
+                let (title, description, _) = metadata_state.as_database_fields();
                 tx.execute(
                     "INSERT INTO link_items (itemId, url, title, description) VALUES (?1, ?2, ?3, ?4)",
                     params![item_id, url, title, description],
@@ -995,88 +1079,95 @@ impl Database {
         }
     }
 
-    /// Find an existing item by content hash
-    pub fn find_by_hash(&self, hash: &str) -> DatabaseResult<Option<StoredItem>> {
-        let conn = self.get_conn()?;
-        let result = conn.query_row(
-            "SELECT id, contentType, contentHash, content, timestamp, sourceApp, sourceAppBundleId, thumbnail, colorRgba, item_id FROM items WHERE contentHash = ?1 LIMIT 1",
-            [hash],
-            Self::row_to_base_item,
-        );
-
-        match result {
-            Ok(mut item) => {
-                if let Some(id) = item.id {
-                    Self::populate_child_content(&conn, &mut item, id)?;
-                }
-                Ok(Some(item))
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+    pub(crate) fn find_by_hash_on(
+        conn: &rusqlite::Connection,
+        hash: &str,
+    ) -> DatabaseResult<Option<(i64, String)>> {
+        use rusqlite::OptionalExtension;
+        Ok(conn
+            .query_row(
+                "SELECT id, item_id FROM items WHERE contentHash = ?1 LIMIT 1",
+                [hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 
-    /// Update the timestamp of an existing item
-    pub fn update_timestamp(&self, id: i64, timestamp: OffsetDateTime) -> DatabaseResult<()> {
-        let conn = self.get_conn()?;
-        let timestamp_str = format_db_timestamp(timestamp);
+    pub(crate) fn update_timestamp_on(
+        conn: &rusqlite::Connection,
+        id: i64,
+        timestamp: OffsetDateTime,
+    ) -> DatabaseResult<()> {
         conn.execute(
             "UPDATE items SET timestamp = ?1 WHERE id = ?2",
-            params![timestamp_str, id],
+            params![format_db_timestamp(timestamp), id],
         )?;
         Ok(())
     }
 
-    /// Update link metadata for an item.
-    /// Updates `link_items` (title, description) and `items.thumbnail` (image).
-    pub fn update_link_metadata(
-        &self,
+    /// Write both halves of the link metadata in the caller's mutation transaction.
+    pub(crate) fn update_link_metadata_on(
+        tx: &rusqlite::Transaction<'_>,
         id: i64,
-        title: Option<&str>,
-        description: Option<&str>,
-        image_data: Option<&[u8]>,
+        state: &LinkMetadataState,
     ) -> DatabaseResult<()> {
-        let conn = self.get_conn()?;
-        conn.execute(
-            "UPDATE link_items SET title = ?1, description = ?2 WHERE itemId = ?3",
-            params![title.unwrap_or(""), description, id],
-        )?;
-        // Store link preview image as items.thumbnail
-        conn.execute(
-            "UPDATE items SET thumbnail = ?1 WHERE id = ?2",
+        let (title, description, image_data) = state.as_database_fields();
+        let updated = tx.execute(
+            "UPDATE items SET thumbnail = ?1 WHERE id = ?2 AND contentType = 'link'",
             params![image_data, id],
         )?;
+        if updated == 0 {
+            return Err(DatabaseError::InconsistentData(format!(
+                "expected link item {id} when updating metadata"
+            )));
+        }
+        let updated = tx.execute(
+            "UPDATE link_items SET title = ?1, description = ?2 WHERE itemId = ?3",
+            params![title, description, id],
+        )?;
+        if updated == 0 {
+            return Err(DatabaseError::InconsistentData(format!(
+                "link item {id} is missing its link_items child row"
+            )));
+        }
         Ok(())
     }
 
-    /// Update image description
-    pub fn update_image_description(&self, id: i64, description: &str) -> DatabaseResult<()> {
-        let conn = self.get_conn()?;
-        // Update both the denormalized content in items and the child table
-        conn.execute(
+    pub(crate) fn update_image_description_on(
+        tx: &rusqlite::Transaction<'_>,
+        id: i64,
+        description: &str,
+    ) -> DatabaseResult<()> {
+        if tx.execute(
             "UPDATE items SET content = ?1 WHERE id = ?2 AND contentType = 'image'",
             params![description, id],
-        )?;
-        conn.execute(
-            "UPDATE image_items SET description = ?1 WHERE itemId = ?2",
-            params![description, id],
-        )?;
+        )? != 1
+            || tx.execute(
+                "UPDATE image_items SET description = ?1 WHERE itemId = ?2",
+                params![description, id],
+            )? != 1
+        {
+            return Err(DatabaseError::InconsistentData(format!(
+                "expected image and child row for item {id}"
+            )));
+        }
         Ok(())
     }
 
-    /// Update text item content in-place
-    pub fn update_text_item(&self, id: i64, text: &str, content_hash: &str) -> DatabaseResult<()> {
-        let conn = self.get_conn()?;
-        // Update the denormalized content in items table and the hash
-        conn.execute(
+    pub(crate) fn update_text_item_on(
+        tx: &rusqlite::Transaction<'_>,
+        id: i64,
+        text: &str,
+    ) -> DatabaseResult<()> {
+        if tx.execute(
             "UPDATE items SET content = ?1, contentHash = ?2 WHERE id = ?3 AND contentType = 'text'",
-            params![text, content_hash, id],
-        )?;
-        // Update the child table
-        conn.execute(
+            params![text, StoredItem::hash_string(text), id],
+        )? != 1 || tx.execute(
             "UPDATE text_items SET value = ?1 WHERE itemId = ?2",
             params![text, id],
-        )?;
+        )? != 1 {
+            return Err(DatabaseError::InconsistentData(format!("expected text and child row for item {id}")));
+        }
         Ok(())
     }
 
@@ -1087,15 +1178,9 @@ impl Database {
         Ok(())
     }
 
-    /// Delete all items (CASCADE handles children).
-    ///
-    /// Clearing history must leave no recoverable plaintext residue. With
-    /// `secure_delete=ON` the DELETE zeroes freed pages; VACUUM then rewrites the
-    /// database file to reclaim and overwrite slack space, and a TRUNCATE
-    /// checkpoint shrinks the WAL so no stale content survives there either.
-    pub fn clear_all(&self) -> DatabaseResult<()> {
+    /// Reclaim freed pages and truncate the WAL after a committed clear.
+    pub(crate) fn vacuum_after_clear(&self) -> DatabaseResult<()> {
         let conn = self.get_conn()?;
-        conn.execute("DELETE FROM items", [])?;
         // VACUUM cannot run inside a transaction; execute it standalone.
         conn.execute_batch("VACUUM;")?;
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
@@ -1111,65 +1196,30 @@ impl Database {
         &self,
         before_timestamp: Option<OffsetDateTime>,
         limit: usize,
-        filter: Option<&ContentTypeFilter>,
-        tag: Option<&ItemTag>,
+        filter: ItemQueryFilter,
         presentation: ListPresentationProfile,
     ) -> DatabaseResult<(Untagged<Vec<RowMetadata>>, u64)> {
         let conn = self.get_conn()?;
-
-        let type_filter_clause = Self::content_type_where_clause(filter, "");
-        let type_filter_clause_and = Self::content_type_where_clause(filter, "AND");
-        let tag_clause_where =
-            Self::tag_where_clause(tag, type_filter_clause.is_empty(), "WHERE", "AND");
-        let tag_clause_and = Self::tag_where_clause(tag, false, "WHERE", "AND");
-
-        let type_filter_params = Self::content_type_params(filter);
-
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM items {} {}",
-            type_filter_clause, tag_clause_where
-        );
-        let mut count_params = type_filter_params.clone();
-        if let Some(tag) = tag {
-            count_params.push(tag.database_str().to_string().into());
-        }
+        let mut predicates = ItemPredicates::new(filter);
         let total_count: i64 = conn.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(count_params),
+            &format!("SELECT COUNT(*) FROM items {}", predicates.sql),
+            rusqlite::params_from_iter(&predicates.params),
             |row| row.get(0),
         )?;
-        let total_count = total_count as u64;
 
-        let sql = if before_timestamp.is_some() {
-            format!(
-                r#"SELECT id, substr(ltrim(content, char(9) || char(10) || char(13) || ' '), 1, {}), contentType, timestamp, sourceApp, sourceAppBundleId, thumbnail, colorRgba, item_id
-                   FROM items WHERE timestamp < ? {} {} ORDER BY timestamp DESC LIMIT ?"#,
-                BROWSE_METADATA_PREFIX_CHARS, type_filter_clause_and, tag_clause_and
-            )
-        } else {
-            format!(
-                r#"SELECT id, substr(ltrim(content, char(9) || char(10) || char(13) || ' '), 1, {}), contentType, timestamp, sourceApp, sourceAppBundleId, thumbnail, colorRgba, item_id
-                   FROM items {} {} ORDER BY timestamp DESC LIMIT ?"#,
-                BROWSE_METADATA_PREFIX_CHARS, type_filter_clause, tag_clause_where
-            )
-        };
-
-        let mut stmt = conn.prepare(&sql)?;
-        // Parameter order mirrors the statement text: optional `timestamp <`
-        // bound first, then the content-type `IN (...)` list, then the tag, then
-        // the limit.
-        let mut param_values: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(ts) = before_timestamp {
-            param_values.push(format_db_timestamp(ts).into());
+            predicates.push("timestamp < ?", [format_db_timestamp(ts).into()]);
         }
-        param_values.extend(type_filter_params);
-        if let Some(tag) = tag {
-            param_values.push(tag.database_str().to_string().into());
-        }
-        param_values.push((limit as i64).into());
+        let sql = format!(
+            r#"SELECT id, substr(ltrim(content, char(9) || char(10) || char(13) || ' '), 1, {}), contentType, timestamp, sourceApp, sourceAppBundleId, thumbnail, colorRgba, item_id
+               FROM items {} ORDER BY timestamp DESC LIMIT ?"#,
+            BROWSE_METADATA_PREFIX_CHARS, predicates.sql
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        predicates.params.push((limit as i64).into());
         let raw_items = stmt
             .query_map(
-                rusqlite::params_from_iter(param_values),
+                rusqlite::params_from_iter(predicates.params),
                 Self::row_to_raw_row_metadata,
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1184,7 +1234,7 @@ impl Database {
             })
             .collect();
 
-        Ok((Untagged::new(items), total_count))
+        Ok((Untagged::new(items), total_count as u64))
     }
 
     /// Fetch items by IDs, preserving the order of the input IDs
@@ -1238,7 +1288,10 @@ impl Database {
         let conn = self.get_conn()?;
         let placeholders = item_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "SELECT contentHash, substr(content, 1, {}), contentType, timestamp, sourceApp, sourceAppBundleId, thumbnail, colorRgba, item_id FROM items WHERE item_id IN ({})",
+            // A failed or pending edit can leave the old body in Tantivy.
+            // Never display that body under a newer SQLite content hash.
+            "SELECT contentHash, substr(content, 1, {}), contentType, timestamp, sourceApp, sourceAppBundleId, thumbnail, colorRgba, item_id FROM items WHERE item_id IN ({})
+             AND NOT EXISTS (SELECT 1 FROM sync_index_queue WHERE queue_key = items.item_id)",
             SEARCH_METADATA_PREFIX_CHARS,
             placeholders
         );
@@ -1282,7 +1335,7 @@ impl Database {
             .collect())
     }
 
-    /// Resolve the set of `item_id`s matching a content-type and/or tag filter.
+    /// Resolve the set of `item_id`s matching a browser filter.
     ///
     /// Used to push browser filters *into* trigram recall instead of discarding
     /// non-matching candidates after ranking has already truncated to
@@ -1297,31 +1350,22 @@ impl Database {
     /// already dominated by matching items.
     pub(crate) fn resolve_filter_item_ids(
         &self,
-        filter: Option<&ContentTypeFilter>,
-        tag: Option<&ItemTag>,
+        filter: ItemQueryFilter,
         max_ids: usize,
     ) -> DatabaseResult<Option<HashSet<String>>> {
-        let type_clause = Self::content_type_where_clause(filter, "");
-        let tag_clause = Self::tag_where_clause(tag, type_clause.is_empty(), "WHERE", "AND");
-        if type_clause.is_empty() && tag_clause.is_empty() {
+        let mut predicates = ItemPredicates::new(filter);
+        if predicates.sql.is_empty() {
             return Ok(None);
         }
 
         let conn = self.get_conn()?;
         // One extra row distinguishes "exactly at the cap" from "over the cap".
-        let sql = format!(
-            "SELECT item_id FROM items {} {} LIMIT ?",
-            type_clause, tag_clause
-        );
-        let mut param_values: Vec<rusqlite::types::Value> = Self::content_type_params(filter);
-        if let Some(tag) = tag {
-            param_values.push(tag.database_str().to_string().into());
-        }
-        param_values.push((max_ids as i64 + 1).into());
+        let sql = format!("SELECT item_id FROM items {} LIMIT ?", predicates.sql);
+        predicates.params.push((max_ids as i64 + 1).into());
 
         let mut stmt = conn.prepare(&sql)?;
         let ids: HashSet<String> = stmt
-            .query_map(rusqlite::params_from_iter(param_values), |row| {
+            .query_map(rusqlite::params_from_iter(predicates.params), |row| {
                 row.get::<_, String>(0)
             })?
             .collect::<Result<HashSet<_>, _>>()?;
@@ -1457,23 +1501,69 @@ impl Database {
         Ok(ids)
     }
 
-    /// Get IDs that would be pruned (for index deletion before database prune).
-    /// Returns (row_id, item_id) pairs so callers can delete from both DB and search index.
-    ///
-    /// This is the single source of truth for the prune set: callers pass the
-    /// returned row IDs straight to [`Database::delete_items_by_ids`] rather
-    /// than letting the database recompute an independent set.
-    pub fn get_prunable_ids(
-        &self,
+    pub(crate) fn all_item_keys(conn: &rusqlite::Connection) -> DatabaseResult<Vec<String>> {
+        let mut stmt = conn.prepare("SELECT item_id FROM items")?;
+        let keys = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(keys)
+    }
+
+    pub(crate) fn queue_full_rebuild(tx: &rusqlite::Transaction<'_>) -> DatabaseResult<u64> {
+        let ids = Self::all_item_keys(tx)?;
+        purr_sync::store::SyncStore::replace_index_queue_on(tx, &ids)?;
+        Ok(ids.len() as u64)
+    }
+
+    /// Only the searchable columns are needed. Avoid loading image bytes,
+    /// bookmarks and file previews into memory on every touch or repair.
+    pub(crate) fn index_document(
+        conn: &rusqlite::Connection,
+        item_id: &str,
+    ) -> DatabaseResult<Option<(String, i64)>> {
+        use rusqlite::OptionalExtension;
+        let row = conn
+            .prepare_cached(
+                "SELECT id, contentType, content, timestamp FROM items WHERE item_id = ?1",
+            )?
+            .query_row([item_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .optional()?;
+        let Some((id, kind, mut text, timestamp)) = row else {
+            return Ok(None);
+        };
+        if kind == "file" {
+            let mut stmt = conn.prepare_cached(
+                "SELECT filename, path FROM file_items WHERE itemId = ?1 ORDER BY ordinal, id",
+            )?;
+            let mut rows = stmt.query([id])?;
+            while let Some(row) = rows.next()? {
+                let filename: String = row.get(0)?;
+                let path: String = row.get(1)?;
+                write!(text, "\n{filename}\n{path}").unwrap();
+            }
+        }
+        Ok(Some((
+            text,
+            parse_db_timestamp(&timestamp).unix_timestamp(),
+        )))
+    }
+
+    pub(crate) fn get_prunable_ids(
+        conn: &rusqlite::Connection,
         max_bytes: i64,
         keep_ratio: f64,
     ) -> DatabaseResult<Vec<(i64, String)>> {
-        let current_size = self.database_size()?;
+        let current_size = Self::database_size_on(conn)?;
         if current_size <= max_bytes {
             return Ok(Vec::new());
         }
-
-        let conn = self.get_conn()?;
 
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))?;
         if count == 0 {
@@ -1508,6 +1598,15 @@ impl Database {
 
         let conn = self.get_conn()?;
         let tx = conn.unchecked_transaction()?;
+        let deleted = Self::delete_items_on(&tx, ids)?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub(crate) fn delete_items_on(
+        tx: &rusqlite::Transaction<'_>,
+        ids: &[i64],
+    ) -> DatabaseResult<usize> {
         let mut deleted = 0usize;
         // Batched to stay well under SQLite's bound-parameter limit.
         for chunk in ids.chunks(DELETE_BATCH_SIZE) {
@@ -1517,151 +1616,64 @@ impl Database {
             let sql = format!("DELETE FROM items WHERE id IN ({})", placeholders);
             deleted += tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
         }
-        tx.commit()?;
-
         Ok(deleted)
     }
 
-    /// Search for short queries (<3 chars) using prefix matching + substring LIKE on recent items.
-    /// Prefix-only search for very short queries (< 3 chars).
-    /// Uses LIKE prefix matching which can leverage the index.
-    /// Returns (id, content, timestamp) sorted by recency.
+    /// Prefix matches for short queries, followed by a recent-item scan if needed.
     pub fn search_prefix_query(
         &self,
         query: &str,
         limit: usize,
-        filter: Option<&ContentTypeFilter>,
-        tag: Option<&ItemTag>,
+        filter: ItemQueryFilter,
     ) -> DatabaseResult<Vec<(i64, String, i64)>> {
-        let conn = self.get_conn()?;
-        let query_lower = query.to_lowercase();
-        let escaped = query_lower.replace('%', "\\%").replace('_', "\\_");
-        let type_filter_and = Self::content_type_where_clause(filter, "AND");
-        let tag_filter_and = Self::tag_where_clause(tag, false, "WHERE", "AND");
-
-        let prefix_pattern = format!("{}%", escaped);
-        let sql = format!(
-            r#"SELECT id, content, CAST(strftime('%s', timestamp) AS INTEGER)
-               FROM items
-               WHERE content LIKE ? ESCAPE '\' COLLATE NOCASE {} {}
-               ORDER BY timestamp DESC
-               LIMIT ?"#,
-            type_filter_and, tag_filter_and
+        let escaped = query.to_lowercase().replace('%', "\\%").replace('_', "\\_");
+        let mut predicates = ItemPredicates::new(filter);
+        predicates.push(
+            r"content LIKE ? ESCAPE '\' COLLATE NOCASE",
+            [format!("{escaped}%").into()],
         );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut param_values: Vec<rusqlite::types::Value> = vec![prefix_pattern.into()];
-        param_values.extend(Self::content_type_params(filter));
-        if let Some(tag) = tag {
-            param_values.push(tag.database_str().to_string().into());
-        }
-        param_values.push((limit as i64).into());
-        let results: Vec<(i64, String, i64)> = stmt
-            .query_map(rusqlite::params_from_iter(param_values), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(results)
+        self.short_query_candidates(limit, predicates)
     }
 
     /// Fetch recent items for short-query fallback scanning.
-    /// Returns (id, content, timestamp) sorted by recency.
     pub fn fetch_recent_items_for_short_query(
         &self,
         limit: usize,
-        filter: Option<&ContentTypeFilter>,
-        tag: Option<&ItemTag>,
+        filter: ItemQueryFilter,
+    ) -> DatabaseResult<Vec<(i64, String, i64)>> {
+        self.short_query_candidates(limit, ItemPredicates::new(filter))
+    }
+
+    fn short_query_candidates(
+        &self,
+        limit: usize,
+        mut predicates: ItemPredicates,
     ) -> DatabaseResult<Vec<(i64, String, i64)>> {
         let conn = self.get_conn()?;
-        let type_filter_where = Self::content_type_where_clause(filter, "WHERE");
-        let tag_filter_where = Self::tag_where_clause(tag, false, "WHERE", "AND");
         let sql = format!(
             r#"SELECT id, content, CAST(strftime('%s', timestamp) AS INTEGER)
-               FROM items
-               {} {}
-               ORDER BY timestamp DESC
-               LIMIT ?"#,
-            type_filter_where, tag_filter_where
+               FROM items {} ORDER BY timestamp DESC LIMIT ?"#,
+            predicates.sql
         );
         let mut stmt = conn.prepare(&sql)?;
-        let mut param_values: Vec<rusqlite::types::Value> = Self::content_type_params(filter);
-        if let Some(tag) = tag {
-            param_values.push(tag.database_str().to_string().into());
-        }
-        param_values.push((limit as i64).into());
-        let results: Vec<(i64, String, i64)> = stmt
-            .query_map(rusqlite::params_from_iter(param_values), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
+        predicates.params.push((limit as i64).into());
+        let results = stmt
+            .query_map(rusqlite::params_from_iter(predicates.params), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-
         Ok(results)
     }
 
-    /// Build a SQL clause for filtering by content type.
-    ///
-    /// The `IN (...)` list is bound as parameters rather than interpolated, so
-    /// callers must splice [`Self::content_type_params`] into their parameter
-    /// vector at the position where this clause appears in the statement.
-    fn content_type_where_clause(filter: Option<&ContentTypeFilter>, prefix: &str) -> String {
-        match Self::content_type_db_types(filter) {
-            None => String::new(),
-            Some(types) => {
-                let placeholders = std::iter::repeat_n("?", types.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let keyword = if prefix.is_empty() { "WHERE" } else { prefix };
-                format!("{} contentType IN ({})", keyword, placeholders)
-            }
-        }
-    }
-
-    /// Bound parameters matching the placeholders in
-    /// [`Self::content_type_where_clause`], in statement order.
-    fn content_type_params(filter: Option<&ContentTypeFilter>) -> Vec<rusqlite::types::Value> {
-        Self::content_type_db_types(filter)
-            .map(|types| {
-                types
-                    .iter()
-                    .map(|t| rusqlite::types::Value::from(t.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    fn content_type_db_types(
-        filter: Option<&ContentTypeFilter>,
-    ) -> Option<&'static [&'static str]> {
-        filter.and_then(|f| f.database_types())
-    }
-
-    fn tag_where_clause(
-        tag: Option<&ItemTag>,
-        no_prior_clause: bool,
-        where_prefix: &str,
-        and_prefix: &str,
-    ) -> String {
-        let Some(_) = tag else {
-            return String::new();
-        };
-        let prefix = if no_prior_clause {
-            where_prefix
-        } else {
-            and_prefix
-        };
-        format!("{prefix} id IN (SELECT itemId FROM item_tags WHERE tag = ?)")
-    }
-
     pub fn add_tag(&self, item_id: i64, tag: ItemTag) -> DatabaseResult<()> {
-        let conn = self.get_conn()?;
+        Self::add_tag_on(&*self.get_conn()?, item_id, tag)
+    }
+
+    pub(crate) fn add_tag_on(
+        conn: &rusqlite::Connection,
+        item_id: i64,
+        tag: ItemTag,
+    ) -> DatabaseResult<()> {
         conn.execute(
             "INSERT OR IGNORE INTO item_tags (itemId, tag) VALUES (?1, ?2)",
             params![item_id, tag.database_str()],
@@ -1670,7 +1682,14 @@ impl Database {
     }
 
     pub fn remove_tag(&self, item_id: i64, tag: ItemTag) -> DatabaseResult<()> {
-        let conn = self.get_conn()?;
+        Self::remove_tag_on(&*self.get_conn()?, item_id, tag)
+    }
+
+    pub(crate) fn remove_tag_on(
+        conn: &rusqlite::Connection,
+        item_id: i64,
+        tag: ItemTag,
+    ) -> DatabaseResult<()> {
         conn.execute(
             "DELETE FROM item_tags WHERE itemId = ?1 AND tag = ?2",
             params![item_id, tag.database_str()],
@@ -1711,7 +1730,13 @@ impl Database {
 
     /// Resolve a string item_id to its numeric row ID.
     pub fn fetch_row_id_by_item_id(&self, item_id: &str) -> DatabaseResult<Option<i64>> {
-        let conn = self.get_conn()?;
+        Self::fetch_row_id_by_item_id_on(&*self.get_conn()?, item_id)
+    }
+
+    pub(crate) fn fetch_row_id_by_item_id_on(
+        conn: &rusqlite::Connection,
+        item_id: &str,
+    ) -> DatabaseResult<Option<i64>> {
         let result = conn.query_row(
             "SELECT id FROM items WHERE item_id = ?1",
             [item_id],
@@ -2182,7 +2207,7 @@ impl Database {
                     Ok((title, desc)) => LinkMetadataState::from_database(
                         title.as_deref(),
                         desc.as_deref(),
-                        item.thumbnail.clone(),
+                        item.thumbnail.take(),
                     )
                     .map_err(|message| {
                         DatabaseError::InconsistentData(format!(
@@ -2645,6 +2670,48 @@ mod tests {
     }
 
     #[test]
+    fn migration_repairs_image_only_links_but_preserves_failed_fetches() {
+        let file = NamedTempFile::new().unwrap();
+        {
+            let db = Database::open(file.path()).unwrap();
+            let image = seed_base_item(&db, "link", "https://example.com/image", Some(vec![7]));
+            let failed = seed_base_item(&db, "link", "https://example.com/failure", None);
+            let conn = db.get_conn().unwrap();
+            conn.execute(
+                "INSERT INTO link_items (itemId, url, title, description)
+                 SELECT id, content, '', CASE WHEN id = ?1 THEN 'Caption' END
+                 FROM items WHERE id IN (?1, ?2)",
+                params![image, failed],
+            )
+            .unwrap();
+            set_user_version(&conn, 1).unwrap();
+        }
+        let db = Database::open(file.path()).unwrap();
+        let items = db.fetch_all_items().unwrap();
+        assert_eq!(items.len(), 2);
+        for item in items {
+            let ClipboardContent::Link {
+                url,
+                metadata_state,
+            } = item.content
+            else {
+                panic!("expected link");
+            };
+            let expected = if url.ends_with("/image") {
+                LinkMetadataState::Loaded {
+                    payload: crate::interface::LinkMetadataPayload::ImageOnly {
+                        image_data: vec![7],
+                        description: Some("Caption".into()),
+                    },
+                }
+            } else {
+                LinkMetadataState::Failed
+            };
+            assert_eq!(metadata_state, expected);
+        }
+    }
+
+    #[test]
     fn test_invalid_link_metadata_shape_is_inconsistency() {
         let db = Database::open_in_memory().unwrap();
         let item_id = seed_base_item(&db, "link", "https://example.com", None);
@@ -2672,7 +2739,12 @@ mod tests {
         seed_base_item(&db, "text", &content, None);
 
         let (items, total_count) = db
-            .fetch_browse_row_metadata(None, 1, None, None, ListPresentationProfile::CompactRow)
+            .fetch_browse_row_metadata(
+                None,
+                1,
+                ItemQueryFilter::All,
+                ListPresentationProfile::CompactRow,
+            )
             .unwrap();
         let items = items.hydrate(&db).unwrap();
 

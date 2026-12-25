@@ -11,15 +11,6 @@ public extension LinkMetadataPayload {
         }
     }
 
-    var description: String? {
-        switch self {
-        case let .titleOnly(_, description),
-             let .imageOnly(_, description),
-             let .titleAndImage(_, _, description):
-            return description
-        }
-    }
-
     var imageData: Data? {
         switch self {
         case let .imageOnly(data, _), let .titleAndImage(_, data, _):

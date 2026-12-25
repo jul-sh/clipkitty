@@ -1,7 +1,7 @@
 use crate::database::{Database, SearchRowMetadata, Untagged};
 use crate::interface::{
-    ClipKittyError, ContentTypeFilter, ItemMatch, ItemQueryFilter, ItemTag,
-    ListPresentationProfile, MatchedExcerptRequest, RowPresentation, SearchResult,
+    ClipKittyError, ItemMatch, ItemQueryFilter, ListPresentationProfile, MatchedExcerptRequest,
+    RowPresentation, SearchResult,
 };
 use crate::match_presentation::{HighlightAnalysisCache, MatchPresentation};
 use crate::models::StoredItem;
@@ -62,14 +62,9 @@ impl<'a> SearchResultAssembler<'a> {
         &self,
         filter: ItemQueryFilter,
     ) -> Result<SearchResult, ClipKittyError> {
-        let (content_type_filter, tag_filter) = split_filter(filter);
-        let (items, total_count) = self.db.fetch_browse_row_metadata(
-            None,
-            1000,
-            content_type_filter.as_ref(),
-            tag_filter.as_ref(),
-            self.presentation,
-        )?;
+        let (items, total_count) =
+            self.db
+                .fetch_browse_row_metadata(None, 1000, filter, self.presentation)?;
         let items = items.hydrate(self.db)?;
         let first_preview_payload = self.presentation().load_first_preview_payload(
             items
@@ -123,8 +118,7 @@ impl<'a> SearchResultAssembler<'a> {
         &self,
         query: &str,
         mode: ShortQueryMode,
-        filter: Option<&ContentTypeFilter>,
-        tag: Option<ItemTag>,
+        filter: ItemQueryFilter,
     ) -> Result<Untagged<Vec<ItemMatch>>, ClipKittyError> {
         if self.token.is_cancelled() {
             return Err(ClipKittyError::Cancelled);
@@ -145,7 +139,7 @@ impl<'a> SearchResultAssembler<'a> {
         // separately (filtering-intuition-review Finding 1).
         let prefix_candidates =
             self.db
-                .search_prefix_query(trimmed, SHORT_QUERY_MAX_RESULTS, filter, tag.as_ref())?;
+                .search_prefix_query(trimmed, SHORT_QUERY_MAX_RESULTS, filter)?;
 
         for (id, _, _) in prefix_candidates {
             if prefix_ids.insert(id) {
@@ -159,11 +153,9 @@ impl<'a> SearchResultAssembler<'a> {
         if matches!(mode, ShortQueryMode::PrefixThenContains)
             && ordered_ids.len() < SHORT_QUERY_MAX_RESULTS
         {
-            let recent_candidates = self.db.fetch_recent_items_for_short_query(
-                SHORT_QUERY_RECENT_WINDOW,
-                filter,
-                tag.as_ref(),
-            )?;
+            let recent_candidates = self
+                .db
+                .fetch_recent_items_for_short_query(SHORT_QUERY_RECENT_WINDOW, filter)?;
             for (id, content, _) in recent_candidates {
                 if prefix_ids.contains(&id) {
                     continue;
@@ -186,8 +178,7 @@ impl<'a> SearchResultAssembler<'a> {
         &self,
         indexer: &crate::indexer::Indexer,
         query: &search::SearchQuery,
-        filter: Option<&ContentTypeFilter>,
-        tag: Option<ItemTag>,
+        filter: ItemQueryFilter,
     ) -> Result<Untagged<Vec<ItemMatch>>, ClipKittyError> {
         if self.token.is_cancelled() {
             return Err(ClipKittyError::Cancelled);
@@ -202,7 +193,7 @@ impl<'a> SearchResultAssembler<'a> {
         // `None` for very broad filters, which fall back to the old behaviour.
         let recall_filter = self
             .db
-            .resolve_filter_item_ids(filter, tag.as_ref(), RECALL_FILTER_ID_CAP)?
+            .resolve_filter_item_ids(filter, RECALL_FILTER_ID_CAP)?
             .map(crate::indexer::RecallFilter::Allowed)
             .unwrap_or(crate::indexer::RecallFilter::None);
 
@@ -215,33 +206,32 @@ impl<'a> SearchResultAssembler<'a> {
             .iter()
             .map(|candidate| candidate.id.as_str())
             .collect();
-        let metadata_rows = self
+        let mut metadata_rows = self
             .db
             .fetch_search_row_metadata_by_string_ids(&ids, self.presentation)?;
         if self.token.is_cancelled() {
             return Err(ClipKittyError::Cancelled);
         }
 
-        let tagged_ids = if let Some(tag) = tag {
-            Some(
-                self.db
+        match filter {
+            ItemQueryFilter::All => {}
+            ItemQueryFilter::ContentType { content_type } => {
+                metadata_rows.retain(|metadata| content_type.matches_db_type(&metadata.db_type));
+            }
+            ItemQueryFilter::Tagged { tag } => {
+                let tagged_ids: HashSet<_> = self
+                    .db
                     .filter_string_ids_by_tag(&ids, tag)?
                     .into_iter()
-                    .collect::<HashSet<_>>(),
-            )
-        } else {
-            None
-        };
+                    .collect();
+                metadata_rows.retain(|metadata| {
+                    tagged_ids.contains(&metadata.row_metadata.item_metadata.item_id)
+                });
+            }
+        }
 
         let metadata_map: HashMap<String, SearchRowMetadata> = metadata_rows
             .into_iter()
-            .filter(|metadata| match &tagged_ids {
-                Some(tagged_ids) => {
-                    tagged_ids.contains(&metadata.row_metadata.item_metadata.item_id)
-                }
-                None => true,
-            })
-            .filter(|metadata| metadata_matches_filter(metadata, filter))
             .map(|metadata| {
                 (
                     metadata.row_metadata.item_metadata.item_id.clone(),
@@ -364,26 +354,6 @@ impl<'a> SearchResultAssembler<'a> {
     }
 }
 
-fn metadata_matches_filter(
-    metadata: &SearchRowMetadata,
-    filter: Option<&ContentTypeFilter>,
-) -> bool {
-    match filter {
-        Some(filter) => filter.matches_db_type(&metadata.db_type),
-        None => true,
-    }
-}
-
 pub(crate) fn uses_short_query_path(parsed_query: &search::SearchQuery) -> bool {
     parsed_query.recall_text().chars().count() < MIN_TRIGRAM_QUERY_LEN
-}
-
-pub(crate) fn split_filter(
-    filter: ItemQueryFilter,
-) -> (Option<ContentTypeFilter>, Option<ItemTag>) {
-    match filter {
-        ItemQueryFilter::All => (None, None),
-        ItemQueryFilter::ContentType { content_type } => (Some(content_type), None),
-        ItemQueryFilter::Tagged { tag } => (None, Some(tag)),
-    }
 }

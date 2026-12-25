@@ -19,6 +19,10 @@ final class MockBrowserStoreClient: BrowserStoreClient {
 
     private var pendingSearchResponses: [BrowserSearchResponse] = []
     private var searchContinuations: [CheckedContinuation<BrowserSearchOutcome, Never>] = []
+    var pendingSearchCount: Int {
+        searchContinuations.count
+    }
+
     var addTagResult: Result<Void, ClipboardError> = .success(())
     var defersTagMutations = false
     var addTagRequests: [(itemId: String, tag: ItemTag)] = []
@@ -35,9 +39,14 @@ final class MockBrowserStoreClient: BrowserStoreClient {
     var startedSearchRequests: [SearchRequest] = []
     var resolveMatchedExcerptRequests: [MatchedExcerptRequestKey] = []
     var loadPreviewDecorationRequests: [PreviewDecorationRequest] = []
+    var linkMetadataRequests: [String] = []
     var matchedExcerptsByQuery: [String: [String: MatchedExcerpt]] = [:]
     var previewPayloadsByQuery: [String: [String: PreviewPayload]] = [:]
-    private var fetchContinuations: [String: [CheckedContinuation<ClipboardItem?, Never>]] = [:]
+    private var fetchContinuations: [String: [UUID: CheckedContinuation<ClipboardItem?, Never>]] = [:]
+    var pendingFetchIds: Set<String> {
+        Set(fetchContinuations.keys)
+    }
+
     private var matchedExcerptContinuations: [MatchedExcerptRequestKey: [CheckedContinuation<[MatchedExcerptResolution], Never>]] = [:]
     private var previewPayloadContinuations: [PreviewDecorationRequest: [CheckedContinuation<PreviewPayload?, Never>]] = [:]
     private var updateTextContinuations: [CheckedContinuation<Result<Void, ClipboardError>, Never>] = []
@@ -75,14 +84,18 @@ final class MockBrowserStoreClient: BrowserStoreClient {
         if let queued = queuedFetchResults.removeValue(forKey: id) {
             return queued
         }
+        let token = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                fetchContinuations[id, default: []].append(continuation)
+                fetchContinuations[id, default: [:]][token] = continuation
             }
         } onCancel: {
             Task { @MainActor in
-                fetchContinuations[id]?.forEach { $0.resume(returning: nil) }
-                fetchContinuations.removeValue(forKey: id)
+                // Cancelling a prefetch must not cancel a newer selection of the same item.
+                fetchContinuations[id]?.removeValue(forKey: token)?.resume(returning: nil)
+                if fetchContinuations[id]?.isEmpty == true {
+                    fetchContinuations.removeValue(forKey: id)
+                }
             }
         }
     }
@@ -138,8 +151,9 @@ final class MockBrowserStoreClient: BrowserStoreClient {
         }
     }
 
-    func fetchLinkMetadata(url _: String, itemId _: String) async -> ClipboardItem? {
-        nil
+    func fetchLinkMetadata(url _: String, itemId: String) async -> ClipboardItem? {
+        linkMetadataRequests.append(itemId)
+        return nil
     }
 
     func addTag(itemId: String, tag: ItemTag) async -> Result<Void, ClipboardError> {
@@ -219,7 +233,7 @@ final class MockBrowserStoreClient: BrowserStoreClient {
 
     func resumeFetch(id: String, with item: ClipboardItem?) {
         if let continuations = fetchContinuations.removeValue(forKey: id) {
-            continuations.forEach { $0.resume(returning: item) }
+            continuations.values.forEach { $0.resume(returning: item) }
         } else {
             queuedFetchResults[id] = item
         }

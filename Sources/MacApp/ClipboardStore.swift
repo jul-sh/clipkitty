@@ -141,14 +141,23 @@ final class ClipboardStore {
     // MARK: - Initialization
 
     private let databaseLocation: ClipboardDatabaseLocation
+    let shouldGenerateLinkPreviews: @MainActor () -> Bool
 
     init(
         databaseLocation: ClipboardDatabaseLocation = .applicationSupport(filename: "clipboard.sqlite"),
         pasteboard: PasteboardProtocol = NSPasteboard.general,
         workspace: WorkspaceProtocol = NSWorkspace.shared,
-        fileManager: FileManagerProtocol = FileManager.default
+        fileManager: FileManagerProtocol = FileManager.default,
+        shouldGenerateLinkPreviews: @escaping @MainActor () -> Bool = {
+            #if ENABLE_LINK_PREVIEWS
+                AppSettings.shared.generateLinkPreviews
+            #else
+                false
+            #endif
+        }
     ) {
         self.databaseLocation = databaseLocation
+        self.shouldGenerateLinkPreviews = shouldGenerateLinkPreviews
         self.pasteboard = pasteboard
         pasteService = PasteService(pasteboard: pasteboard)
         self.workspace = workspace
@@ -239,7 +248,7 @@ final class ClipboardStore {
                 session: session,
                 previewLoader: PreviewLoader(repository: session.repository)
             )
-            pruneIfNeeded()
+            scheduleLaunchMaintenance(session)
             #if ENABLE_ICLOUD_SYNC
                 initializeSyncRuntime(with: session.store)
             #endif
@@ -267,7 +276,7 @@ final class ClipboardStore {
                     session: session,
                     previewLoader: PreviewLoader(repository: session.repository)
                 )
-                self.pruneIfNeeded()
+                self.scheduleLaunchMaintenance(session)
                 #if ENABLE_ICLOUD_SYNC
                     self.initializeSyncRuntime(with: session.store)
                 #endif
@@ -370,7 +379,7 @@ final class ClipboardStore {
         /// Fetch link metadata using LinkPresentation and persist to database
         /// Returns the updated item if successful
         func fetchLinkMetadata(url: String, itemId: String) async -> ClipboardItem? {
-            guard case let .ready(_, previewLoader) = state else { return nil }
+            guard shouldGenerateLinkPreviews(), case let .ready(_, previewLoader) = state else { return nil }
             let item = await previewLoader.refreshLinkMetadata(url: url, itemId: itemId)
             if item != nil {
                 invalidateContent()
@@ -496,7 +505,6 @@ final class ClipboardStore {
                 self.invalidateContent()
                 #if ENABLE_LINK_PREVIEWS
                     if !itemId.isEmpty, URL(string: text) != nil, text.hasPrefix("http") {
-                        guard AppSettings.shared.generateLinkPreviews else { return }
                         _ = await self.fetchLinkMetadata(url: text, itemId: itemId)
                     }
                 #endif
@@ -1192,8 +1200,13 @@ final class ClipboardStore {
 
     // MARK: - Pruning
 
-    func pruneIfNeeded() {
-        Task { await pruneToLimit() }
+    private func scheduleLaunchMaintenance(_ session: StoreSession) {
+        Task {
+            await pruneToLimit()
+            if case let .success(processed) = await session.repository.resumeIndexMaintenance(), processed > 0 {
+                invalidateContent()
+            }
+        }
     }
 
     /// Prune the database to the configured size limit, then refresh the

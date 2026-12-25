@@ -42,6 +42,7 @@ struct ContentView: View {
         _viewModel = State(initialValue: BrowserViewModel(
             client: ClipboardStoreBrowserClient(store: store),
             filterCatalog: BrowserFilterCatalog(includesFileItems: Self.includesFileItems),
+            shouldGenerateLinkPreviews: store.shouldGenerateLinkPreviews,
             onSelect: onSelect,
             onCopyOnly: onCopyOnly,
             onDismiss: onDismiss,

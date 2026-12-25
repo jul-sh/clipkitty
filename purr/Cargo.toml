@@ -46,12 +46,13 @@ strsim = "*"
 triple_accel = "*"
 unicode-normalization = "0.1"
 uuid = { version = "*", features = ["v4", "serde"] }
-purr-sync = { path = "../purr-sync", optional = true }
+# The durable search queue is shared with local-only builds.
+purr-sync = { path = "../purr-sync" }
 
 [features]
 default = ["serde", "sync"]
 serde = []
-sync = ["dep:purr-sync"]
+sync = []
 perf-log = []
 
 [dev-dependencies]

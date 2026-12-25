@@ -6,8 +6,8 @@ use crate::error::{SyncError, SyncResult};
 use crate::event::ItemEvent;
 use crate::snapshot::ItemSnapshot;
 use crate::types::{
-    CheckpointState, DeferredReason, IndexQueueEntry, IndexQueueOperation, ItemEventPayload,
-    VersionVector, FLAG_INDEX_DIRTY, INDEX_QUEUE_RESET_KEY, REPLAY_RESYNC_DEVICE_ID,
+    CheckpointState, DeferredReason, IgnoreReason, IndexQueueEntry, IndexQueueOperation,
+    ItemEventPayload, VersionVector, INDEX_QUEUE_RESET_KEY, REPLAY_RESYNC_DEVICE_ID,
 };
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
@@ -181,6 +181,13 @@ impl SyncStore {
     /// Append a remote event to sync_events (non-local).
     pub fn append_remote_event(&self, event: &ItemEvent) -> SyncResult<()> {
         let conn = self.get_conn()?;
+        Self::append_remote_event_on_connection(&conn, event)
+    }
+
+    pub(crate) fn append_remote_event_on_connection(
+        conn: &rusqlite::Connection,
+        event: &ItemEvent,
+    ) -> SyncResult<()> {
         conn.execute(
             r#"INSERT OR IGNORE INTO sync_events
                (event_id, item_id, origin_device_id, schema_version, recorded_at,
@@ -199,8 +206,7 @@ impl SyncStore {
         Ok(())
     }
 
-    /// Fetch uncompacted events for a given item in the same deterministic order
-    /// replay uses when interpreting checkpoint watermarks.
+    /// Fetch uncompacted events for a given item in a deterministic order.
     pub fn fetch_uncompacted_events(&self, item_id: &str) -> SyncResult<Vec<ItemEvent>> {
         let conn = self.get_conn()?;
         let mut stmt = conn.prepare(
@@ -455,12 +461,24 @@ impl SyncStore {
 
     /// Fetch all snapshots (for full resync).
     pub fn fetch_all_snapshots(&self) -> SyncResult<Vec<ItemSnapshot>> {
+        self.fetch_snapshots("")
+    }
+
+    /// Deleted items are absent from the clipboard read model. Retain their
+    /// local bases as well when rebuilding after a zone-token reset.
+    pub fn fetch_tombstone_snapshots(&self) -> SyncResult<Vec<ItemSnapshot>> {
+        self.fetch_snapshots(
+            "WHERE item_id IN (SELECT item_id FROM sync_projection WHERE is_tombstoned = 1)",
+        )
+    }
+
+    fn fetch_snapshots(&self, filter: &'static str) -> SyncResult<Vec<ItemSnapshot>> {
         let conn = self.get_conn()?;
-        let mut stmt = conn.prepare(
-            r#"SELECT item_id, snapshot_revision, schema_version,
-                      covers_through_event, aggregate_state, uploaded, uploaded_at
-               FROM sync_snapshots"#,
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT item_id, snapshot_revision, schema_version,
+                    covers_through_event, aggregate_state, uploaded, uploaded_at
+             FROM sync_snapshots {filter}"
+        ))?;
         let rows = stmt
             .query_map([], |row| {
                 let gid: String = row.get(0)?;
@@ -505,31 +523,7 @@ impl SyncStore {
 
     /// Fetch snapshots that have not been uploaded yet (for the upload queue).
     pub fn fetch_pending_upload_snapshots(&self) -> SyncResult<Vec<ItemSnapshot>> {
-        let conn = self.get_conn()?;
-        let mut stmt = conn.prepare(
-            r#"SELECT item_id, snapshot_revision, schema_version,
-                      covers_through_event, aggregate_state, uploaded, uploaded_at
-               FROM sync_snapshots WHERE uploaded = 0"#,
-        )?;
-        let rows = stmt
-            .query_map([], |row| {
-                let gid: String = row.get(0)?;
-                let rev: i64 = row.get(1)?;
-                let schema: u32 = row.get(2)?;
-                let covers: Option<String> = row.get(3)?;
-                let agg: String = row.get(4)?;
-                let uploaded: bool = row.get::<_, i32>(5)? != 0;
-                let uploaded_at: Option<i64> = row.get(6)?;
-                Ok((gid, rev as u64, schema, covers, agg, uploaded, uploaded_at))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        rows.into_iter()
-            .map(|(gid, rev, schema, covers, agg, uploaded, uploaded_at)| {
-                ItemSnapshot::from_stored(gid, rev, schema, covers, &agg, uploaded, uploaded_at)
-                    .map_err(SyncError::InconsistentData)
-            })
-            .collect()
+        self.fetch_snapshots("WHERE uploaded = 0")
     }
 
     /// Check whether a specific item's snapshot has been uploaded.
@@ -720,10 +714,12 @@ impl SyncStore {
         };
         let conn = self.get_conn()?;
         conn.execute(
-            r#"INSERT OR REPLACE INTO sync_deferred_events
+            r#"INSERT INTO sync_deferred_events
                (event_id, item_id, origin_device_id, schema_version, recorded_at,
                 payload_type, payload_data, deferred_reason, deferred_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"#,
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+               ON CONFLICT(event_id) DO UPDATE SET deferred_reason = excluded.deferred_reason
+               WHERE sync_deferred_events.deferred_reason <> excluded.deferred_reason"#,
             params![
                 event.event_id,
                 event.item_id,
@@ -847,20 +843,38 @@ impl SyncStore {
 
     // ── Dedup ────────────────────────────────────────────────────────────
 
-    /// Check if a remote event has already been applied.
+    /// Local event rows are committed alongside their aggregate, so their
+    /// primary keys are already durable proof of application. Check them too,
+    /// including rows created before this device got a stable CloudKit ID.
+    pub(crate) fn applied_event_reason(&self, event_id: &str) -> SyncResult<Option<IgnoreReason>> {
+        Ok(self.get_conn()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sync_events WHERE event_id = ?1 AND is_local = 1),
+                    EXISTS (SELECT 1 FROM sync_dedup WHERE event_id = ?1)",
+            [event_id],
+            |row| {
+                Ok(match (row.get::<_, bool>(0)?, row.get::<_, bool>(1)?) {
+                    (true, _) => Some(IgnoreReason::LocalEcho),
+                    (false, true) => Some(IgnoreReason::AlreadyApplied),
+                    (false, false) => None,
+                })
+            },
+        )?)
+    }
+
     pub fn is_event_applied(&self, event_id: &str) -> SyncResult<bool> {
-        let conn = self.get_conn()?;
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sync_dedup WHERE event_id = ?1",
-            params![event_id],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
+        Ok(self.applied_event_reason(event_id)?.is_some())
     }
 
     /// Mark a remote event as applied.
     pub fn mark_event_applied(&self, event_id: &str) -> SyncResult<()> {
         let conn = self.get_conn()?;
+        Self::mark_event_applied_on_connection(&conn, event_id)
+    }
+
+    pub(crate) fn mark_event_applied_on_connection(
+        conn: &rusqlite::Connection,
+        event_id: &str,
+    ) -> SyncResult<()> {
         conn.execute(
             "INSERT OR IGNORE INTO sync_dedup (event_id, applied_at) VALUES (?1, ?2)",
             params![event_id, OffsetDateTime::now_utc().unix_timestamp()],
@@ -1019,119 +1033,118 @@ impl SyncStore {
 
     // ── Search Index Queue ───────────────────────────────────────────────
 
-    fn enqueue_index_operation(
-        &self,
-        item_id: &str,
-        operation: IndexQueueOperation,
+    /// The caller owns the transaction that changes the corresponding item.
+    /// A reset supersedes every outstanding operation. Later upserts always
+    /// follow it, even when both edits happen in the same second.
+    pub fn enqueue_index_entry(
+        tx: &rusqlite::Transaction<'_>,
+        entry: &IndexQueueEntry,
     ) -> SyncResult<()> {
-        debug_assert_ne!(operation, IndexQueueOperation::Reset);
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        let conn = self.get_conn()?;
-        conn.execute(
+        let (operation, item_id) = match entry {
+            IndexQueueEntry::Reset => {
+                Self::clear_index_queue_on(tx)?;
+                (IndexQueueOperation::Reset, None)
+            }
+            IndexQueueEntry::Upsert { item_id } => (IndexQueueOperation::Upsert, Some(item_id)),
+            IndexQueueEntry::Delete { item_id } => (IndexQueueOperation::Delete, Some(item_id)),
+        };
+        if item_id.is_some_and(|id| id == INDEX_QUEUE_RESET_KEY) {
+            return Err(SyncError::InconsistentData(
+                "reserved index queue key".into(),
+            ));
+        }
+        tx.prepare_cached(
             r#"INSERT INTO sync_index_queue (queue_key, operation, item_id, updated_at)
-               VALUES (?1, ?2, ?1, ?3)
+               VALUES (?1, ?2, ?3, ?4)
                ON CONFLICT(queue_key) DO UPDATE SET
                  operation = excluded.operation,
                  item_id = excluded.item_id,
                  updated_at = excluded.updated_at"#,
-            params![item_id, operation.as_str(), now],
-        )?;
+        )?
+        .execute(params![
+            entry.queue_key(),
+            operation.as_str(),
+            item_id,
+            OffsetDateTime::now_utc().unix_timestamp()
+        ])?;
         Ok(())
     }
 
-    pub fn enqueue_index_reset(&self) -> SyncResult<()> {
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        let conn = self.get_conn()?;
-        conn.execute(
-            r#"INSERT INTO sync_index_queue (queue_key, operation, item_id, updated_at)
-               VALUES (?1, ?2, NULL, ?3)
-               ON CONFLICT(queue_key) DO UPDATE SET
-                 operation = excluded.operation,
-                 item_id = excluded.item_id,
-                 updated_at = excluded.updated_at"#,
-            params![
-                INDEX_QUEUE_RESET_KEY,
-                IndexQueueOperation::Reset.as_str(),
-                now
-            ],
-        )?;
+    pub fn replace_index_queue_on(
+        tx: &rusqlite::Transaction<'_>,
+        item_ids: &[String],
+    ) -> SyncResult<()> {
+        Self::enqueue_index_entry(tx, &IndexQueueEntry::Reset)?;
+        for item_id in item_ids {
+            Self::enqueue_index_entry(
+                tx,
+                &IndexQueueEntry::Upsert {
+                    item_id: item_id.clone(),
+                },
+            )?;
+        }
         Ok(())
-    }
-
-    pub fn enqueue_index_upsert(&self, item_id: &str) -> SyncResult<()> {
-        self.enqueue_index_operation(item_id, IndexQueueOperation::Upsert)
-    }
-
-    pub fn enqueue_index_delete(&self, item_id: &str) -> SyncResult<()> {
-        self.enqueue_index_operation(item_id, IndexQueueOperation::Delete)
     }
 
     pub fn replace_index_queue_with_full_rebuild(&self, item_ids: &[String]) -> SyncResult<()> {
-        let now = OffsetDateTime::now_utc().unix_timestamp();
         let conn = self.get_conn()?;
         let tx = conn.unchecked_transaction()?;
+        Self::replace_index_queue_on(&tx, item_ids)?;
+        tx.commit()?;
+        Ok(())
+    }
 
-        tx.execute("DELETE FROM sync_index_queue", [])?;
-        tx.execute(
-            r#"INSERT INTO sync_index_queue (queue_key, operation, item_id, updated_at)
-               VALUES (?1, ?2, NULL, ?3)
-               ON CONFLICT(queue_key) DO UPDATE SET
-                 operation = excluded.operation,
-                 item_id = excluded.item_id,
-                 updated_at = excluded.updated_at"#,
-            params![
-                INDEX_QUEUE_RESET_KEY,
-                IndexQueueOperation::Reset.as_str(),
-                now
-            ],
-        )?;
-
-        for item_id in item_ids {
-            tx.execute(
-                r#"INSERT INTO sync_index_queue (queue_key, operation, item_id, updated_at)
-                   VALUES (?1, ?2, ?1, ?3)
-                   ON CONFLICT(queue_key) DO UPDATE SET
-                     operation = excluded.operation,
-                     item_id = excluded.item_id,
-                     updated_at = excluded.updated_at"#,
-                params![item_id, IndexQueueOperation::Upsert.as_str(), now],
-            )?;
-        }
-
-        tx.execute(
-            r#"INSERT INTO sync_dirty_flags (flag_name, flag_value, updated_at)
-               VALUES (?1, ?2, ?3)
-               ON CONFLICT(flag_name) DO UPDATE SET
-                 flag_value = excluded.flag_value,
-                 updated_at = excluded.updated_at"#,
-            params![FLAG_INDEX_DIRTY, 1_i64, now],
+    pub fn enqueue_index_delete(&self, item_id: &str) -> SyncResult<()> {
+        let conn = self.get_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        Self::enqueue_index_entry(
+            &tx,
+            &IndexQueueEntry::Delete {
+                item_id: item_id.to_owned(),
+            },
         )?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn fetch_index_queue(&self, limit: usize) -> SyncResult<Vec<IndexQueueEntry>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
+        Self::fetch_index_queue_on(&*self.get_conn()?, limit, None)
+    }
 
-        let conn = self.get_conn()?;
-        let mut stmt = conn.prepare(
-            r#"SELECT queue_key, operation, item_id
-               FROM sync_index_queue
+    pub fn fetch_index_queue_on(
+        conn: &rusqlite::Connection,
+        limit: usize,
+        priority_item: Option<&str>,
+    ) -> SyncResult<Vec<IndexQueueEntry>> {
+        // Bound the sort even when a full history rebuild is pending. The
+        // first scan uses (updated_at, queue_key), the others use the PK.
+        let mut stmt = conn.prepare_cached(
+            r#"WITH candidates AS (
+                 SELECT * FROM (
+                   SELECT * FROM sync_index_queue
+                   WHERE queue_key != ?3 AND queue_key IS NOT ?2
+                   ORDER BY updated_at, queue_key LIMIT ?1
+                 )
+                 UNION ALL
+                 SELECT * FROM sync_index_queue WHERE queue_key IN (?3, ?2)
+               )
+               SELECT queue_key, operation, item_id FROM candidates
                ORDER BY
-                 CASE operation WHEN 'reset' THEN 0 ELSE 1 END,
+                 CASE WHEN operation = 'reset' THEN 0 WHEN queue_key = ?2 THEN 1 ELSE 2 END,
                  updated_at ASC,
                  queue_key ASC
                LIMIT ?1"#,
         )?;
         let entries = stmt
-            .query_map(params![limit as i64], |row| {
-                let queue_key: String = row.get(0)?;
-                let operation_raw: String = row.get(1)?;
-                let item_id: Option<String> = row.get(2)?;
-                Ok((queue_key, operation_raw, item_id))
-            })?
+            .query_map(
+                params![limit as i64, priority_item, INDEX_QUEUE_RESET_KEY],
+                |row| {
+                    let queue_key: String = row.get(0)?;
+                    let operation_raw: String = row.get(1)?;
+                    let item_id: Option<String> = row.get(2)?;
+                    Ok((queue_key, operation_raw, item_id))
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()?;
 
         entries
@@ -1171,34 +1184,39 @@ impl SyncStore {
             .collect()
     }
 
-    pub fn remove_index_queue_entries(&self, queue_keys: &[&str]) -> SyncResult<usize> {
-        if queue_keys.is_empty() {
-            return Ok(0);
+    pub fn acknowledge_index_batch(
+        tx: &rusqlite::Transaction<'_>,
+        entries: &[IndexQueueEntry],
+    ) -> SyncResult<()> {
+        let mut stmt = tx.prepare_cached("DELETE FROM sync_index_queue WHERE queue_key = ?1")?;
+        for entry in entries {
+            stmt.execute([entry.queue_key()])?;
         }
-        let conn = self.get_conn()?;
-        let placeholders: Vec<String> = (1..=queue_keys.len()).map(|i| format!("?{i}")).collect();
-        let sql = format!(
-            "DELETE FROM sync_index_queue WHERE queue_key IN ({})",
-            placeholders.join(", ")
-        );
-        let params: Vec<&dyn rusqlite::ToSql> = queue_keys
-            .iter()
-            .map(|id| id as &dyn rusqlite::ToSql)
-            .collect();
-        Ok(conn.execute(&sql, params.as_slice())?)
+        Ok(())
+    }
+
+    pub fn has_index_work(&self) -> SyncResult<bool> {
+        Ok(self.get_conn()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_index_queue)",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn count_index_queue_entries(&self) -> SyncResult<usize> {
-        let conn = self.get_conn()?;
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM sync_index_queue", [], |row| {
-            row.get(0)
-        })?;
-        Ok(count as usize)
+        Self::count_index_queue_on(&*self.get_conn()?)
     }
 
-    pub fn clear_index_queue(&self) -> SyncResult<()> {
-        let conn = self.get_conn()?;
-        conn.execute("DELETE FROM sync_index_queue", [])?;
+    pub fn count_index_queue_on(conn: &rusqlite::Connection) -> SyncResult<usize> {
+        Ok(
+            conn.query_row("SELECT COUNT(*) FROM sync_index_queue", [], |row| {
+                row.get::<_, i64>(0)
+            })? as usize,
+        )
+    }
+
+    pub fn clear_index_queue_on(tx: &rusqlite::Transaction<'_>) -> SyncResult<()> {
+        tx.execute("DELETE FROM sync_index_queue", [])?;
         Ok(())
     }
 
@@ -1265,20 +1283,57 @@ impl SyncStore {
         Ok(deleted_events)
     }
 
-    /// Clear all sync state except device_state (preserves device_id).
-    pub fn clear_sync_state(&self) -> SyncResult<()> {
-        let conn = self.get_conn()?;
+    /// Reset projections without losing the index queue, which tracks changes
+    /// to the clipboard read model independently of the CloudKit cursor.
+    pub(crate) fn clear_replay_bases(conn: &rusqlite::Connection) -> SyncResult<()> {
         conn.execute_batch(
             r#"
-            DELETE FROM sync_events;
             DELETE FROM sync_snapshots;
             DELETE FROM sync_projection;
             DELETE FROM sync_deferred_events;
-            DELETE FROM sync_dedup;
             DELETE FROM sync_dirty_flags;
-            DELETE FROM sync_index_queue;
             "#,
         )?;
+        Ok(())
+    }
+
+    /// The remaining snapshots are local bases retained across a full resync.
+    /// Their events (including pending uploads) are already incorporated. A
+    /// *replacement* checkpoint, however, must replay its own tail from scratch.
+    pub(crate) fn retain_events_for_bases(conn: &rusqlite::Connection) -> SyncResult<()> {
+        conn.execute_batch(
+            "DELETE FROM sync_events WHERE item_id NOT IN (SELECT item_id FROM sync_snapshots);
+             DELETE FROM sync_dedup WHERE event_id NOT IN (SELECT event_id FROM sync_events)
+                                      AND event_id NOT IN (SELECT covers_through_event
+                                                           FROM sync_snapshots WHERE covers_through_event IS NOT NULL);",
+        )?;
+        // A surviving live item is re-uploaded as one checkpoint. Keep
+        // evidence of its pending events for tail replay without sending
+        // their payloads a second time. A pending delete still needs its
+        // own upload so that absence is never treated as proof of deletion.
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_dedup (event_id, applied_at)
+             SELECT event_id, ?1 FROM sync_events
+             WHERE is_local = 1 AND uploaded = 0
+               AND item_id IN (SELECT item_id FROM sync_projection WHERE is_tombstoned = 0)",
+            [OffsetDateTime::now_utc().unix_timestamp()],
+        )?;
+        conn.execute(
+            "DELETE FROM sync_events WHERE is_local = 1 AND uploaded = 0
+               AND item_id IN (SELECT item_id FROM sync_projection WHERE is_tombstoned = 0)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Clear all sync state except device_state (preserves device_id).
+    pub fn clear_sync_state(&self) -> SyncResult<()> {
+        let conn = self.get_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        Self::clear_replay_bases(&tx)?;
+        Self::retain_events_for_bases(&tx)?;
+        tx.execute("DELETE FROM sync_index_queue", [])?;
+        tx.commit()?;
         Ok(())
     }
 }

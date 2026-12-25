@@ -7,16 +7,23 @@ use crate::interface::{
     MatchedExcerptRequest, MatchedExcerptResolution, NewFileInput, PreviewPayload, SearchOutcome,
     SearchResult, StoreBootstrapPlan, TransferFetchOutcome,
 };
+use crate::interface::{IndexMaintenanceOutcome, LinkMetadataState};
+use crate::models::StoredItem;
 #[cfg(feature = "sync")]
-use crate::sync_bridge::{snapshot_from_stored_item_with_bookmark, RealSyncEmitter, SyncEmitter};
+use crate::sync_bridge::{snapshot_from_stored_item_with_bookmark, SyncEmitter};
 use crate::{match_presentation, save_service, search_service};
+use purr_sync::store::SyncStore;
+use purr_sync::types::IndexQueueEntry;
+use rusqlite::Transaction;
+
 use once_cell::sync::Lazy;
 use parking_lot::{Condvar, Mutex};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+const LOCAL_INDEX_BATCH: u32 = 64;
 const MAXIMUM_TRANSFER_ITEM_COUNT: usize = 50;
 const MAXIMUM_TRANSFER_TEXT_BYTE_COUNT: u64 = 10 * 1024 * 1024;
 const MAXIMUM_TRANSFER_IMAGE_BYTE_COUNT: u64 = 50 * 1024 * 1024;
@@ -253,49 +260,19 @@ fn init_rayon() {
 #[derive(uniffi::Object)]
 pub struct ClipboardStore {
     admission: Arc<StoreAdmission>,
-    /// Serializes item/read-model mutations with conditional transfer deletion.
-    /// SQLite provides the final compare-and-delete atomicity; this lock keeps
-    /// sync projection changes and derived-index maintenance in the same order.
+    /// Orders local mutations, remote materialization and index maintenance.
     mutation: Mutex<()>,
     db: Arc<Database>,
     indexer: Arc<Indexer>,
     analysis_cache: Arc<match_presentation::HighlightAnalysisCache>,
     #[cfg(feature = "sync")]
-    sync_emitter: Arc<RealSyncEmitter>,
-}
-
-struct SearchCompletionCell {
-    terminal: Mutex<Option<Result<SearchOutcome, ClipKittyError>>>,
-    notify: Notify,
-}
-
-impl SearchCompletionCell {
-    fn new() -> Self {
-        Self {
-            terminal: Mutex::new(None),
-            notify: Notify::new(),
-        }
-    }
-
-    fn finish(&self, terminal: Result<SearchOutcome, ClipKittyError>) {
-        *self.terminal.lock() = Some(terminal);
-        self.notify.notify_waiters();
-    }
-
-    async fn wait(&self) -> Result<SearchOutcome, ClipKittyError> {
-        loop {
-            if let Some(terminal) = self.terminal.lock().clone() {
-                return terminal;
-            }
-            self.notify.notified().await;
-        }
-    }
+    sync_emitter: SyncEmitter,
 }
 
 #[derive(uniffi::Object)]
 pub struct SearchOperation {
     token: CancellationToken,
-    completion: Arc<SearchCompletionCell>,
+    completion: watch::Receiver<Option<Result<SearchOutcome, ClipKittyError>>>,
 }
 
 impl Drop for SearchOperation {
@@ -311,7 +288,7 @@ impl ClipboardStore {
         let database = Arc::new(Database::open_in_memory().map_err(ClipKittyError::from)?);
         let indexer = Indexer::new_in_memory()?;
         #[cfg(feature = "sync")]
-        let sync_emitter = Arc::new(RealSyncEmitter::new(Arc::clone(&database)));
+        let sync_emitter = SyncEmitter::new();
 
         Ok(Self {
             admission: StoreAdmission::new(),
@@ -371,9 +348,9 @@ impl ClipboardStore {
         Self::remove_stale_index_dirs(&index_path);
         let indexer = Indexer::new(&index_path)?;
         #[cfg(feature = "sync")]
-        let sync_emitter = Arc::new(RealSyncEmitter::new(Arc::clone(&db)));
+        let sync_emitter = SyncEmitter::new();
 
-        Ok(Self {
+        let store = Self {
             admission: StoreAdmission::new(),
             mutation: Mutex::new(()),
             db,
@@ -381,7 +358,13 @@ impl ClipboardStore {
             analysis_cache: Arc::new(match_presentation::HighlightAnalysisCache::default()),
             #[cfg(feature = "sync")]
             sync_emitter,
-        })
+        };
+        // Recover committed but unindexed writes even when iCloud is off.
+        // Failed batches remain durable for subsequent maintenance.
+        if SyncStore::new(&store.db.pool()?).has_index_work()? {
+            let _ = store.drain_index_queue(LOCAL_INDEX_BATCH, None);
+        }
+        Ok(store)
     }
 
     fn inspect_bootstrap(path: &Path) -> Result<StoreBootstrapPlan, ClipKittyError> {
@@ -392,7 +375,7 @@ impl ClipboardStore {
             IndexInspection::RebuildRequired => true,
             // Chunked indexing means one parent item can expand to multiple index units.
             // Still rebuild if the database has content but the matching-version index is empty.
-            IndexInspection::Ready { doc_count } => db_count > 0 && doc_count == 0,
+            IndexInspection::Ready { doc_count } => (db_count == 0) != (doc_count == 0),
         };
 
         if needs_rebuild {
@@ -402,22 +385,91 @@ impl ClipboardStore {
         Ok(StoreBootstrapPlan::Ready)
     }
 
-    fn rebuild_index_contents(&self) -> Result<(), ClipKittyError> {
-        let items = self.db.fetch_all_items()?;
-        self.indexer.delete_all_documents()?;
-        use rayon::prelude::*;
-        let prepared: Vec<_> = items
-            .par_iter()
-            .map(|item| {
-                let text = item.searchable_text().into_owned();
-                (item.item_id.as_str(), text, item.timestamp_unix)
-            })
-            .collect();
-        for (item_id, text, ts) in prepared {
-            self.indexer.add_document(item_id, &text, ts)?;
-        }
-        self.indexer.commit()?;
-        Ok(())
+    /// The mutation lock is held by the caller. A transaction cannot escape
+    /// this closure, so even single-connection stores release it before drain.
+    fn transaction<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, ClipKittyError>,
+    ) -> Result<T, ClipKittyError> {
+        let mut conn = self.db.get_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result = f(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn mutate<T>(
+        &self,
+        f: impl FnOnce(&mut save_service::Mutation<'_>) -> Result<T, ClipKittyError>,
+    ) -> Result<T, ClipKittyError> {
+        self.mutate_then(f, |_| Ok(()))
+    }
+
+    fn mutate_then<T>(
+        &self,
+        f: impl FnOnce(&mut save_service::Mutation<'_>) -> Result<T, ClipKittyError>,
+        after_commit: impl FnOnce(&T) -> Result<(), ClipKittyError>,
+    ) -> Result<T, ClipKittyError> {
+        let _permit = self.admission.admit()?;
+        let _mutation = self.mutation.lock();
+        let (result, priority_item) = self.transaction(|tx| {
+            let mut mutation = save_service::Mutation {
+                tx,
+                priority_item: None,
+                #[cfg(feature = "sync")]
+                sync: &self.sync_emitter,
+            };
+            Ok((f(&mut mutation)?, mutation.priority_item))
+        })?;
+        // SQLite is authoritative. Returning an indexing error after commit
+        // would invite a duplicate write. A failed drain leaves the queue intact.
+        let _ = self.drain_index_queue(LOCAL_INDEX_BATCH, priority_item.as_deref());
+        after_commit(&result)?;
+        Ok(result)
+    }
+
+    fn drain_index_queue(
+        &self,
+        limit: u32,
+        priority_item: Option<&str>,
+    ) -> Result<IndexMaintenanceOutcome, ClipKittyError> {
+        // Hold the SQLite writer reservation while applying and acknowledging
+        // a batch. Another handle cannot replace a key between those steps.
+        // A crash after Tantivy commits simply replays idempotent operations.
+        self.transaction(|tx| {
+            let entries = SyncStore::fetch_index_queue_on(tx, limit as usize, priority_item)?;
+            let processed = entries.len() as u64;
+            if !entries.is_empty() {
+                self.indexer
+                    .write_batch(|batch| -> Result<(), ClipKittyError> {
+                        for entry in &entries {
+                            match entry {
+                                IndexQueueEntry::Reset => batch.delete_all_documents()?,
+                                IndexQueueEntry::Upsert { item_id } => {
+                                    match Database::index_document(tx, item_id)? {
+                                        Some((text, timestamp)) => {
+                                            batch.add_document(item_id, &text, timestamp)?
+                                        }
+                                        None => batch.delete_document(item_id)?,
+                                    }
+                                }
+                                IndexQueueEntry::Delete { item_id } => {
+                                    batch.delete_document(item_id)?
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?;
+                SyncStore::acknowledge_index_batch(tx, &entries)?;
+            }
+            match SyncStore::count_index_queue_on(tx)? {
+                0 => Ok(IndexMaintenanceOutcome::Completed { processed }),
+                remaining => Ok(IndexMaintenanceOutcome::MoreRemaining {
+                    processed,
+                    remaining: remaining as u64,
+                }),
+            }
+        })
     }
 
     fn begin_search_operation(
@@ -427,15 +479,15 @@ impl ClipboardStore {
         presentation: ListPresentationProfile,
     ) -> Arc<SearchOperation> {
         let token = CancellationToken::new();
-        let completion = Arc::new(SearchCompletionCell::new());
+        let (finish, completion) = watch::channel(None);
         let operation = Arc::new(SearchOperation {
             token: token.clone(),
-            completion: completion.clone(),
+            completion,
         });
         let permit = match self.admission.admit_search(token.clone()) {
             Ok(permit) => permit,
             Err(error) => {
-                completion.finish(Err(error));
+                let _ = finish.send(Some(Err(error)));
                 return operation;
             }
         };
@@ -467,7 +519,7 @@ impl ClipboardStore {
                 Err(ClipKittyError::Cancelled) => Ok(SearchOutcome::Cancelled),
                 Err(error) => Err(error),
             };
-            completion.finish(terminal);
+            let _ = finish.send(Some(terminal));
         });
 
         operation
@@ -485,16 +537,8 @@ impl ClipboardStore {
     pub fn rebuild_index(&self) -> Result<(), ClipKittyError> {
         let _permit = self.admission.admit()?;
         let _mutation = self.mutation.lock();
-        self.rebuild_index_contents()?;
-        #[cfg(feature = "sync")]
-        {
-            use purr_sync::store::SyncStore;
-            use purr_sync::types::FLAG_INDEX_DIRTY;
-
-            let sync = SyncStore::new(&self.db.pool()?);
-            sync.clear_index_queue()?;
-            sync.set_dirty_flag(FLAG_INDEX_DIRTY, false)?;
-        }
+        self.transaction(|tx| Ok(Database::queue_full_rebuild(tx)?))?;
+        self.drain_index_queue(u32::MAX, None)?;
         Ok(())
     }
 
@@ -506,6 +550,7 @@ impl ClipboardStore {
         }
         self.admission.wait_for_operations();
         let _ = self.indexer.prepare_for_suspend();
+        self.analysis_cache.clear();
         self.db.close_for_suspend();
         self.admission.finish_suspension();
     }
@@ -532,43 +577,6 @@ impl ClipboardStore {
     }
 }
 
-impl ClipboardStore {
-    /// Emit the appropriate sync event for an insert outcome.
-    #[cfg(feature = "sync")]
-    fn emit_for_insert(&self, outcome: &save_service::InsertOutcome) -> Result<(), ClipKittyError> {
-        match outcome {
-            save_service::InsertOutcome::Deduplicated {
-                item_id,
-                touched_at_unix,
-                ..
-            } => {
-                self.sync_emitter
-                    .emit_item_touched(item_id, *touched_at_unix)?;
-            }
-            save_service::InsertOutcome::Inserted { item_id, item, .. } => {
-                let snapshot = crate::sync_bridge::snapshot_from_stored_item(item);
-                self.sync_emitter.emit_item_created(item_id, snapshot)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Look up the stable string item_id for a row ID, for use in sync emission.
-    #[cfg(feature = "sync")]
-    fn resolve_item_id(&self, row_id: i64) -> Result<Option<String>, ClipKittyError> {
-        Ok(self.db.fetch_item_id_by_row_id(row_id)?)
-    }
-}
-
-impl ClipboardStore {
-    /// Resolve a string item_id to its numeric row ID, returning an error if not found.
-    fn require_row_id(&self, item_id: &str) -> Result<i64, ClipKittyError> {
-        self.db
-            .fetch_row_id_by_item_id(item_id)?
-            .ok_or_else(|| ClipKittyError::InvalidInput(format!("item not found: {item_id}")))
-    }
-}
-
 #[uniffi::export]
 pub fn inspect_store_bootstrap(db_path: String) -> Result<StoreBootstrapPlan, ClipKittyError> {
     init_rayon();
@@ -590,18 +598,9 @@ impl ClipboardStore {
         source_app: Option<String>,
         source_app_bundle_id: Option<String>,
     ) -> Result<String, ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        let _mutation = self.mutation.lock();
-        let outcome = save_service::save_text(
-            &self.db,
-            &self.indexer,
-            text,
-            source_app,
-            source_app_bundle_id,
-        )?;
-        #[cfg(feature = "sync")]
-        self.emit_for_insert(&outcome)?;
-        Ok(outcome.ffi_id())
+        self.mutate(|mutation| {
+            mutation.save(StoredItem::new_text(text, source_app, source_app_bundle_id))
+        })
     }
 
     pub async fn search(
@@ -694,18 +693,16 @@ impl ClipboardStore {
         source_app: Option<String>,
         source_app_bundle_id: Option<String>,
     ) -> Result<String, ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        let _mutation = self.mutation.lock();
-        let outcome = save_service::save_files(
-            &self.db,
-            &self.indexer,
-            files,
-            source_app,
-            source_app_bundle_id,
-        )?;
-        #[cfg(feature = "sync")]
-        self.emit_for_insert(&outcome)?;
-        Ok(outcome.ffi_id())
+        self.mutate(|mutation| {
+            if files.is_empty() {
+                return Err(ClipKittyError::InvalidInput("No files provided".into()));
+            }
+            mutation.save(StoredItem::new_files(
+                files,
+                source_app,
+                source_app_bundle_id,
+            ))
+        })
     }
 
     pub fn save_image(
@@ -716,42 +713,26 @@ impl ClipboardStore {
         source_app_bundle_id: Option<String>,
         is_animated: bool,
     ) -> Result<String, ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        let _mutation = self.mutation.lock();
-        let outcome = save_service::save_image(
-            &self.db,
-            &self.indexer,
-            image_data,
-            thumbnail,
-            source_app,
-            source_app_bundle_id,
-            is_animated,
-        )?;
-        #[cfg(feature = "sync")]
-        self.emit_for_insert(&outcome)?;
-        Ok(outcome.ffi_id())
+        self.mutate(|mutation| {
+            if image_data.is_empty() {
+                return Err(ClipKittyError::InvalidInput("Empty image data".into()));
+            }
+            mutation.save(StoredItem::new_image_with_thumbnail(
+                image_data,
+                thumbnail,
+                source_app,
+                source_app_bundle_id,
+                is_animated,
+            ))
+        })
     }
 
     pub fn update_link_metadata(
         &self,
         item_id: String,
-        title: Option<String>,
-        description: Option<String>,
-        image_data: Option<Vec<u8>>,
+        state: LinkMetadataState,
     ) -> Result<(), ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        let _mutation = self.mutation.lock();
-        let row_id = self.require_row_id(&item_id)?;
-        #[allow(unused_variables)]
-        let resolved =
-            save_service::update_link_metadata(&self.db, row_id, title, description, image_data)?;
-        #[cfg(feature = "sync")]
-        {
-            let snapshot = crate::sync_bridge::link_metadata_snapshot(&resolved);
-            self.sync_emitter
-                .emit_link_metadata_updated(&item_id, snapshot)?;
-        }
-        Ok(())
+        self.mutate(|mutation| mutation.update_link_metadata(&item_id, state))
     }
 
     pub fn update_image_description(
@@ -759,126 +740,62 @@ impl ClipboardStore {
         item_id: String,
         description: String,
     ) -> Result<(), ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        let _mutation = self.mutation.lock();
-        let row_id = self.require_row_id(&item_id)?;
-        // Bake in the "Image: " label once, up front, so the sync event and the
-        // local store record the identical prefixed description across devices.
-        let description = crate::interface::format_image_description(&description);
-        #[cfg(feature = "sync")]
-        self.sync_emitter
-            .emit_image_description_updated(&item_id, &description)?;
-
-        #[allow(unused_variables)]
-        let reindex =
-            save_service::update_image_description(&self.db, &self.indexer, row_id, description)?;
-
-        #[cfg(feature = "sync")]
-        if matches!(reindex, save_service::ReindexOutcome::IndexFailed) {
-            let _ = self.sync_emitter.set_index_dirty();
-        }
+        self.mutate(|mutation| mutation.update_image_description(&item_id, &description))?;
+        self.analysis_cache.remove(&item_id);
         Ok(())
     }
 
     pub fn update_text_item(&self, item_id: String, text: String) -> Result<(), ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        let _mutation = self.mutation.lock();
-        let row_id = self.require_row_id(&item_id)?;
-        #[cfg(feature = "sync")]
-        self.sync_emitter.emit_text_edited(&item_id, &text)?;
-
-        #[allow(unused_variables)]
-        let reindex = save_service::update_text_item(&self.db, &self.indexer, row_id, text)?;
-
-        #[cfg(feature = "sync")]
-        if matches!(reindex, save_service::ReindexOutcome::IndexFailed) {
-            let _ = self.sync_emitter.set_index_dirty();
-        }
+        self.mutate(|mutation| mutation.update_text(&item_id, text))?;
+        self.analysis_cache.remove(&item_id);
         Ok(())
     }
 
     pub fn update_timestamp(&self, item_id: String) -> Result<(), ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        let _mutation = self.mutation.lock();
-        let row_id = self.require_row_id(&item_id)?;
-        #[allow(unused_variables)]
-        let timestamp_unix = match save_service::update_timestamp(&self.db, &self.indexer, row_id)?
-        {
-            save_service::TouchOutcome::Indexed { timestamp_unix } => timestamp_unix,
-            save_service::TouchOutcome::IndexFailed { timestamp_unix } => {
-                #[cfg(feature = "sync")]
-                let _ = self.sync_emitter.set_index_dirty();
-                timestamp_unix
-            }
-        };
-
-        #[cfg(feature = "sync")]
-        self.sync_emitter
-            .emit_item_touched(&item_id, timestamp_unix)?;
-        Ok(())
+        self.mutate(|mutation| mutation.touch(&item_id))
     }
 
     pub fn add_tag(&self, item_id: String, tag: ItemTag) -> Result<(), ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        let _mutation = self.mutation.lock();
-        let row_id = self.require_row_id(&item_id)?;
-        #[cfg(feature = "sync")]
-        self.sync_emitter.emit_bookmark_set(&item_id)?;
-
-        save_service::add_tag(&self.db, row_id, tag)
+        self.mutate(|mutation| mutation.add_tag(&item_id, tag))
     }
 
     pub fn remove_tag(&self, item_id: String, tag: ItemTag) -> Result<(), ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        let _mutation = self.mutation.lock();
-        let row_id = self.require_row_id(&item_id)?;
-        #[cfg(feature = "sync")]
-        self.sync_emitter.emit_bookmark_cleared(&item_id)?;
-
-        save_service::remove_tag(&self.db, row_id, tag)
+        self.mutate(|mutation| mutation.remove_tag(&item_id, tag))
     }
 
     pub fn delete_item(&self, item_id: String) -> Result<(), ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        let _mutation = self.mutation.lock();
-        let row_id = self.require_row_id(&item_id)?;
-        #[cfg(feature = "sync")]
-        self.sync_emitter.emit_item_deleted(&item_id)?;
-
-        #[allow(unused_variables)]
-        let reindex = save_service::delete_item(&self.db, &self.indexer, row_id)?;
-
-        #[cfg(feature = "sync")]
-        if matches!(reindex, save_service::ReindexOutcome::IndexFailed) {
-            let _ = self.sync_emitter.set_index_dirty();
-        }
-        Ok(())
+        self.mutate_then(
+            |mutation| mutation.delete(item_id.clone()),
+            |_| {
+                self.analysis_cache.remove(&item_id);
+                let _ = self.db.reclaim_unused_space();
+                Ok(())
+            },
+        )
     }
 
     pub fn clear(&self) -> Result<(), ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        let _mutation = self.mutation.lock();
-        #[cfg(feature = "sync")]
-        for row_id in self.db.fetch_all_item_ids()? {
-            if let Some(stable_id) = self.resolve_item_id(row_id)? {
-                self.sync_emitter.emit_item_deleted(&stable_id)?;
-            }
-        }
-
-        save_service::clear(&self.db, &self.indexer)
+        self.mutate_then(
+            |mutation| mutation.clear(),
+            |_| {
+                self.analysis_cache.clear();
+                self.db.vacuum_after_clear()?;
+                Ok(())
+            },
+        )
     }
 
     pub fn prune_to_size(&self, max_bytes: i64, keep_ratio: f64) -> Result<u64, ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        let _mutation = self.mutation.lock();
-        let outcome = save_service::prune_to_size(&self.db, &self.indexer, max_bytes, keep_ratio)?;
-
-        #[cfg(feature = "sync")]
-        for item_id in &outcome.deleted_ids {
-            self.sync_emitter.emit_item_deleted(item_id)?;
-        }
-
-        Ok(outcome.bytes_freed)
+        self.mutate_then(
+            |mutation| mutation.prune(max_bytes, keep_ratio),
+            |&deleted| {
+                if deleted > 0 {
+                    self.analysis_cache.clear();
+                    let _ = self.db.reclaim_unused_space();
+                }
+                Ok(())
+            },
+        )
     }
 }
 
@@ -897,159 +814,105 @@ impl ClipboardStore {
         let fork_item_id = uuid::Uuid::new_v4().to_string();
         let item = stored_item_from_snapshot(fork_item_id.clone(), snapshot)
             .map_err(ClipKittyError::InvalidInput)?;
-        self.queue_search_upsert(&fork_item_id)?;
-        let row_id = self.db.insert_item(&item)?;
-        if snapshot.is_bookmarked {
-            self.db
-                .add_tag(row_id, crate::interface::ItemTag::Bookmark)?;
-        }
-        self.sync_emitter
-            .emit_item_created(&fork_item_id, snapshot.clone())?;
-        Ok(fork_item_id)
+        self.transaction(|tx| {
+            let row_id = Database::insert_item_on(tx, &item)?;
+            if snapshot.is_bookmarked {
+                Database::add_tag_on(tx, row_id, ItemTag::Bookmark)?;
+            }
+            self.sync_emitter
+                .create(tx, &fork_item_id, snapshot.clone())?;
+            SyncStore::enqueue_index_entry(
+                tx,
+                &IndexQueueEntry::Upsert {
+                    item_id: fork_item_id.clone(),
+                },
+            )?;
+            Ok(fork_item_id)
+        })
     }
 
-    fn queue_search_upsert(&self, item_id: &str) -> Result<(), ClipKittyError> {
-        use purr_sync::store::SyncStore;
-        use purr_sync::types::FLAG_INDEX_DIRTY;
-
-        let sync = SyncStore::new(&self.db.pool()?);
-        sync.enqueue_index_upsert(item_id)?;
-        sync.set_dirty_flag(FLAG_INDEX_DIRTY, true)?;
-        Ok(())
-    }
-
-    fn queue_search_delete(&self, item_id: &str) -> Result<(), ClipKittyError> {
-        use purr_sync::store::SyncStore;
-        use purr_sync::types::FLAG_INDEX_DIRTY;
-
-        let sync = SyncStore::new(&self.db.pool()?);
-        sync.enqueue_index_delete(item_id)?;
-        sync.set_dirty_flag(FLAG_INDEX_DIRTY, true)?;
-        Ok(())
-    }
-
-    /// Materialize a sync aggregate into the local items table.
-    ///
-    /// For Live aggregates: upsert into items table (insert if new, update if exists).
-    /// For Tombstoned aggregates: delete from items table.
-    /// Returns the current local row ID when the item remains live.
+    /// Materialization, projection acknowledgement and index work must all
+    /// commit together. Remote changes are drained by bounded maintenance.
     fn materialize_aggregate(
         &self,
         item_id: &str,
         aggregate: &purr_sync::types::ItemAggregate,
-        index_dirty: bool,
-        fallback_local_item_id: Option<i64>,
-    ) -> Result<Option<i64>, ClipKittyError> {
+    ) -> Result<(), ClipKittyError> {
         use crate::sync_bridge::stored_item_from_snapshot;
-        use purr_sync::store::{ProjectionState, SyncStore};
+        use purr_sync::store::ProjectionState;
         use purr_sync::types::ItemAggregate;
 
-        let sync = SyncStore::new(&self.db.pool()?);
-
-        // Resolve local row ID: look up by item_id in the items table,
-        // falling back to the caller-provided hint.
-        let local_item_id = self
-            .db
-            .fetch_row_id_by_item_id(item_id)?
-            .or(fallback_local_item_id);
-
-        match aggregate {
-            ItemAggregate::Live(live) => {
-                let item = stored_item_from_snapshot(item_id.to_string(), &live.snapshot)
-                    .map_err(ClipKittyError::InvalidInput)?;
-
-                if index_dirty {
-                    self.queue_search_upsert(item_id)?;
-                }
-
-                if let Some(local_id) = local_item_id {
-                    self.db.replace_item_preserving_id(local_id, &item)?;
+        self.transaction(|tx| {
+            let existing = Database::fetch_row_id_by_item_id_on(tx, item_id)?;
+            let (state, entry) = match aggregate {
+                ItemAggregate::Live(live) => {
+                    let item = stored_item_from_snapshot(item_id.to_string(), &live.snapshot)
+                        .map_err(ClipKittyError::InvalidInput)?;
+                    let id = match existing {
+                        Some(id) => {
+                            Database::replace_item_preserving_id(tx, id, &item)?;
+                            id
+                        }
+                        None => Database::insert_item_on(tx, &item)?,
+                    };
                     if live.snapshot.is_bookmarked {
-                        self.db
-                            .add_tag(local_id, crate::interface::ItemTag::Bookmark)?;
+                        Database::add_tag_on(tx, id, ItemTag::Bookmark)?;
                     } else {
-                        self.db
-                            .remove_tag(local_id, crate::interface::ItemTag::Bookmark)?;
+                        Database::remove_tag_on(tx, id, ItemTag::Bookmark)?;
                     }
-                    sync.upsert_projection(
-                        item_id,
-                        &ProjectionState::Materialized {
+                    (
+                        ProjectionState::Materialized {
                             versions: live.versions,
                         },
-                    )?;
-                    return Ok(Some(local_id));
+                        IndexQueueEntry::Upsert {
+                            item_id: item_id.to_owned(),
+                        },
+                    )
                 }
-
-                // No existing local item — insert fresh.
-                let new_id = self.db.insert_item(&item)?;
-                if live.snapshot.is_bookmarked {
-                    self.db
-                        .add_tag(new_id, crate::interface::ItemTag::Bookmark)?;
+                ItemAggregate::Tombstoned(tomb) => {
+                    if let Some(id) = existing {
+                        Database::delete_items_on(tx, &[id])?;
+                    }
+                    (
+                        ProjectionState::Tombstoned {
+                            versions: tomb.versions,
+                        },
+                        IndexQueueEntry::Delete {
+                            item_id: item_id.to_owned(),
+                        },
+                    )
                 }
-                sync.upsert_projection(
-                    item_id,
-                    &ProjectionState::Materialized {
-                        versions: live.versions,
-                    },
-                )?;
-                Ok(Some(new_id))
-            }
-            ItemAggregate::Tombstoned(tomb) => {
-                if index_dirty {
-                    self.queue_search_delete(item_id)?;
-                }
-                if let Some(local_id) = local_item_id {
-                    self.db.delete_item(local_id)?;
-                }
-                sync.upsert_projection(
-                    item_id,
-                    &ProjectionState::Tombstoned {
-                        versions: tomb.versions,
-                    },
-                )?;
-                Ok(None)
-            }
-        }
+            };
+            SyncStore::upsert_projection_on_connection(tx, item_id, &state)?;
+            SyncStore::enqueue_index_entry(tx, &entry)?;
+            Ok(())
+        })?;
+        self.analysis_cache.remove(item_id);
+        Ok(())
     }
 
     /// Re-materialize the current sync snapshot for an item into the read model.
     ///
     /// This lets duplicate/already-applied remote records heal the read model if
     /// sync state was stored successfully but a prior materialization failed.
-    fn materialize_current_sync_state(
-        &self,
-        item_id: &str,
-        index_dirty: bool,
-        fallback_local_item_id: Option<i64>,
-    ) -> Result<Option<i64>, ClipKittyError> {
-        use purr_sync::store::SyncStore;
-
+    fn materialize_current_sync_state(&self, item_id: &str) -> Result<(), ClipKittyError> {
         let sync = SyncStore::new(&self.db.pool()?);
-        let Some(_) = sync.fetch_projection(item_id)? else {
-            return Ok(self
-                .db
-                .fetch_row_id_by_item_id(item_id)?
-                .or(fallback_local_item_id));
-        };
+        if sync.fetch_projection(item_id)?.is_none() {
+            return Ok(());
+        }
         let snapshot = sync.fetch_snapshot(item_id)?.ok_or_else(|| {
             ClipKittyError::DataInconsistency(format!(
                 "sync projection for item `{item_id}` is missing snapshot state"
             ))
         })?;
 
-        self.materialize_aggregate(
-            item_id,
-            &snapshot.aggregate,
-            index_dirty,
-            fallback_local_item_id,
-        )
+        self.materialize_aggregate(item_id, &snapshot.aggregate)
     }
 
     fn local_snapshots_for_full_resync(
         &self,
     ) -> Result<Vec<purr_sync::snapshot::ItemSnapshot>, ClipKittyError> {
         use purr_sync::snapshot::ItemSnapshot;
-        use purr_sync::store::SyncStore;
         use purr_sync::types::{ItemAggregate, LiveItemState, VersionVector, SYNC_SCHEMA_VERSION};
 
         let items = self.db.fetch_all_items()?;
@@ -1121,6 +984,7 @@ impl ClipboardStore {
         let Ok(_permit) = self.admission.admit() else {
             return;
         };
+        let _mutation = self.mutation.lock();
         self.sync_emitter.set_device_id(device_id);
     }
 
@@ -1130,7 +994,6 @@ impl ClipboardStore {
     ) -> Result<Vec<crate::interface::SyncEventRecord>, ClipKittyError> {
         let _permit = self.admission.admit()?;
         use crate::interface::SyncEventRecord;
-        use purr_sync::store::SyncStore;
 
         let sync = SyncStore::new(&self.db.pool()?);
         let events = sync.fetch_pending_upload_events()?;
@@ -1158,7 +1021,6 @@ impl ClipboardStore {
     ) -> Result<Vec<crate::interface::SyncSnapshotRecord>, ClipKittyError> {
         let _permit = self.admission.admit()?;
         use crate::interface::SyncSnapshotRecord;
-        use purr_sync::store::SyncStore;
 
         let sync = SyncStore::new(&self.db.pool()?);
         let snapshots = sync.fetch_pending_upload_snapshots()?;
@@ -1180,7 +1042,7 @@ impl ClipboardStore {
     /// Mark events as uploaded after CloudKit confirms receipt.
     pub fn mark_events_uploaded(&self, event_ids: Vec<String>) -> Result<(), ClipKittyError> {
         let _permit = self.admission.admit()?;
-        use purr_sync::store::SyncStore;
+        let _mutation = self.mutation.lock();
 
         let sync = SyncStore::new(&self.db.pool()?);
         let refs: Vec<&str> = event_ids.iter().map(|s| s.as_str()).collect();
@@ -1191,7 +1053,7 @@ impl ClipboardStore {
     /// Mark a snapshot as uploaded to CloudKit.
     pub fn mark_snapshot_uploaded(&self, item_id: String) -> Result<(), ClipKittyError> {
         let _permit = self.admission.admit()?;
-        use purr_sync::store::SyncStore;
+        let _mutation = self.mutation.lock();
 
         let sync = SyncStore::new(&self.db.pool()?);
         sync.mark_snapshot_uploaded(&item_id)?;
@@ -1212,21 +1074,6 @@ impl ClipboardStore {
         use purr_sync::event::ItemEvent;
         use purr_sync::replay;
         use purr_sync::snapshot::ItemSnapshot;
-        use std::collections::HashMap;
-
-        let mut known_local_item_ids: HashMap<String, Option<i64>> = HashMap::new();
-        for item_id in snapshot_records
-            .iter()
-            .map(|record| record.item_id.as_str())
-            .chain(event_records.iter().map(|record| record.item_id.as_str()))
-        {
-            // A lookup failure must not be read as "no local row": that would
-            // send materialization down the insert branch and duplicate the item.
-            if !known_local_item_ids.contains_key(item_id) {
-                let row_id = self.db.fetch_row_id_by_item_id(item_id)?;
-                known_local_item_ids.insert(item_id.to_string(), row_id);
-            }
-        }
 
         // Apply snapshots first.
         let mut snapshots_applied: usize = 0;
@@ -1244,12 +1091,7 @@ impl ClipboardStore {
 
             let item_id = snapshot.item_id.clone();
             let applied = replay::apply_remote_snapshots(&self.db.pool()?, &[snapshot])?;
-            let local_item_id = self.materialize_current_sync_state(
-                &item_id,
-                true,
-                known_local_item_ids.get(&item_id).copied().flatten(),
-            )?;
-            known_local_item_ids.insert(item_id, local_item_id);
+            self.materialize_current_sync_state(&item_id)?;
             if applied > 0 {
                 snapshots_applied += 1;
             }
@@ -1312,14 +1154,8 @@ impl ClipboardStore {
             if !blocks_token && snapshot_item_ids.contains(item_id.as_str()) {
                 continue;
             }
-            match self.materialize_current_sync_state(
-                item_id,
-                true,
-                known_local_item_ids.get(item_id).copied().flatten(),
-            ) {
-                Ok(local_item_id) => {
-                    known_local_item_ids.insert(item_id.clone(), local_item_id);
-                }
+            match self.materialize_current_sync_state(item_id) {
+                Ok(()) => {}
                 Err(_) if blocks_token => {
                     batch_result.materialization_failures += 1;
                 }
@@ -1385,24 +1221,15 @@ impl ClipboardStore {
         )
         .map_err(|e| ClipKittyError::InvalidInput(e))?;
 
-        let fallback_local_item_id = self.db.fetch_row_id_by_item_id(&record.item_id)?;
         let result = replay::apply_remote_event(&self.db.pool()?, &event)?;
 
         match &result {
             ApplyResult::Applied(_) => {
-                let _ = self.materialize_current_sync_state(
-                    &record.item_id,
-                    true,
-                    fallback_local_item_id,
-                )?;
+                self.materialize_current_sync_state(&record.item_id)?;
                 Ok(SyncApplyOutcome::Applied)
             }
             ApplyResult::Ignored(IgnoreReason::AlreadyApplied) => {
-                let _ = self.materialize_current_sync_state(
-                    &record.item_id,
-                    true,
-                    fallback_local_item_id,
-                )?;
+                self.materialize_current_sync_state(&record.item_id)?;
                 Ok(SyncApplyOutcome::Ignored)
             }
             ApplyResult::Ignored(_) => Ok(SyncApplyOutcome::Ignored),
@@ -1441,9 +1268,8 @@ impl ClipboardStore {
         .map_err(|e| ClipKittyError::InvalidInput(e))?;
 
         let item_id = snapshot.item_id.clone();
-        let fallback_local_item_id = self.db.fetch_row_id_by_item_id(&item_id)?;
         let applied = replay::apply_remote_snapshots(&self.db.pool()?, &[snapshot])?;
-        let _ = self.materialize_current_sync_state(&item_id, true, fallback_local_item_id)?;
+        self.materialize_current_sync_state(&item_id)?;
         Ok(applied > 0)
     }
 
@@ -1492,10 +1318,10 @@ impl ClipboardStore {
         use purr_sync::event::ItemEvent;
         use purr_sync::replay;
         use purr_sync::snapshot::ItemSnapshot;
-        use purr_sync::store::SyncStore;
-        use std::collections::HashSet;
 
-        let local_snapshots_before_resync = self.local_snapshots_for_full_resync()?;
+        let sync = SyncStore::new(&self.db.pool()?);
+        let mut local_bases = self.local_snapshots_for_full_resync()?;
+        local_bases.extend(sync.fetch_tombstone_snapshots()?);
 
         let remote_snapshots: Vec<ItemSnapshot> = snapshot_records
             .into_iter()
@@ -1512,25 +1338,6 @@ impl ClipboardStore {
                 .map_err(|e| ClipKittyError::InvalidInput(e))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let remote_item_ids: HashSet<String> = remote_snapshots
-            .iter()
-            .map(|snapshot| snapshot.item_id.clone())
-            .collect();
-        let mut local_base_snapshots: Vec<ItemSnapshot> = local_snapshots_before_resync
-            .into_iter()
-            .filter(|snapshot| !remote_item_ids.contains(&snapshot.item_id))
-            .map(|mut snapshot| {
-                // Local bases are not CloudKit checkpoints. They exist so tail
-                // events with explicit item IDs can apply, while plain absence
-                // from CloudKit still cannot delete local data.
-                snapshot.covers_through_event = None;
-                snapshot
-            })
-            .collect();
-        let local_base_count = local_base_snapshots.len();
-        let mut resync_snapshots = remote_snapshots;
-        resync_snapshots.append(&mut local_base_snapshots);
-
         let tail_events: Vec<ItemEvent> = tail_event_records
             .into_iter()
             .map(|r| {
@@ -1547,16 +1354,16 @@ impl ClipboardStore {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut result = replay::full_resync(&self.db.pool()?, &resync_snapshots, &tail_events)?;
-        result.checkpoints_applied = result.checkpoints_applied.saturating_sub(local_base_count);
+        let result = replay::full_resync_with_local_bases(
+            &self.db.pool()?,
+            &remote_snapshots,
+            &local_bases,
+            &tail_events,
+        )?;
 
-        // CloudKit only deletes local data via explicit tombstone snapshots/events.
-        // Absence from the full feed means "missing remote proof", not "deleted".
-        let sync = SyncStore::new(&self.db.pool()?);
         let all_snapshots = sync.fetch_all_snapshots()?;
         for snapshot in &all_snapshots {
-            let _ =
-                self.materialize_aggregate(&snapshot.item_id, &snapshot.aggregate, true, None)?;
+            self.materialize_aggregate(&snapshot.item_id, &snapshot.aggregate)?;
         }
         for (_original_item_id, plan) in &result.fork_plans {
             let _ = self.materialize_forked_snapshot(&plan.forked_snapshot)?;
@@ -1578,14 +1385,12 @@ impl ClipboardStore {
     ) -> Result<crate::interface::SyncDeviceState, ClipKittyError> {
         let _permit = self.admission.admit()?;
         use crate::interface::SyncDeviceState;
-        use purr_sync::store::SyncStore;
-        use purr_sync::types::{FLAG_INDEX_DIRTY, FLAG_NEEDS_FULL_RESYNC};
+        use purr_sync::types::FLAG_NEEDS_FULL_RESYNC;
 
         let sync = SyncStore::new(&self.db.pool()?);
         let token = sync.fetch_zone_change_token(&device_id)?;
         let needs_resync = sync.get_dirty_flag(FLAG_NEEDS_FULL_RESYNC)?;
-        let index_dirty =
-            sync.get_dirty_flag(FLAG_INDEX_DIRTY)? || sync.count_index_queue_entries()? > 0;
+        let index_dirty = sync.has_index_work()?;
 
         Ok(SyncDeviceState {
             device_id,
@@ -1602,7 +1407,7 @@ impl ClipboardStore {
         token: Option<Vec<u8>>,
     ) -> Result<(), ClipKittyError> {
         let _permit = self.admission.admit()?;
-        use purr_sync::store::SyncStore;
+        let _mutation = self.mutation.lock();
 
         let sync = SyncStore::new(&self.db.pool()?);
         // An explicit write: `None` clears the token. The coordinator relies
@@ -1619,7 +1424,6 @@ impl ClipboardStore {
         max_age_days: u32,
     ) -> Result<Vec<String>, ClipKittyError> {
         let _permit = self.admission.admit()?;
-        use purr_sync::store::SyncStore;
 
         let threshold =
             time::OffsetDateTime::now_utc().unix_timestamp() - (max_age_days as i64 * 86400);
@@ -1631,112 +1435,31 @@ impl ClipboardStore {
     /// Delete local event records after their CloudKit counterparts have been deleted.
     pub fn purge_cloud_events(&self, event_ids: Vec<String>) -> Result<u64, ClipKittyError> {
         let _permit = self.admission.admit()?;
-        use purr_sync::store::SyncStore;
+        let _mutation = self.mutation.lock();
 
         let sync = SyncStore::new(&self.db.pool()?);
         let refs: Vec<&str> = event_ids.iter().map(|s| s.as_str()).collect();
         let count = sync.delete_events_and_dedup_by_ids(&refs)?;
         Ok(count as u64)
     }
+}
 
-    /// Clear the index_dirty flag (after a successful rebuild).
-    pub fn clear_index_dirty_flag(&self) -> Result<(), ClipKittyError> {
-        let _permit = self.admission.admit()?;
-        use purr_sync::store::SyncStore;
-        use purr_sync::types::FLAG_INDEX_DIRTY;
-
-        let sync = SyncStore::new(&self.db.pool()?);
-        if sync.count_index_queue_entries()? == 0 {
-            sync.set_dirty_flag(FLAG_INDEX_DIRTY, false)?;
-        }
-        Ok(())
-    }
-
+#[uniffi::export]
+impl ClipboardStore {
     /// Enqueue every live item for derived search-index catch-up.
     pub fn enqueue_full_index_rebuild(&self) -> Result<u64, ClipKittyError> {
         let _permit = self.admission.admit()?;
         let _mutation = self.mutation.lock();
-        use purr_sync::store::SyncStore;
-
-        let items = self.db.fetch_all_items()?;
-        let item_ids: Vec<String> = items.into_iter().map(|item| item.item_id).collect();
-        let sync = SyncStore::new(&self.db.pool()?);
-        sync.replace_index_queue_with_full_rebuild(&item_ids)?;
-        Ok(item_ids.len() as u64)
+        self.transaction(|tx| Ok(Database::queue_full_rebuild(tx)?))
     }
 
-    /// Process a bounded number of queued search-index updates.
     pub fn process_index_queue(
         &self,
         max_items: u32,
-    ) -> Result<crate::interface::IndexMaintenanceOutcome, ClipKittyError> {
+    ) -> Result<IndexMaintenanceOutcome, ClipKittyError> {
         let _permit = self.admission.admit()?;
         let _mutation = self.mutation.lock();
-        use crate::interface::IndexMaintenanceOutcome;
-        use purr_sync::store::SyncStore;
-        use purr_sync::types::{IndexQueueEntry, FLAG_INDEX_DIRTY};
-
-        let sync = SyncStore::new(&self.db.pool()?);
-        if max_items == 0 {
-            let remaining = sync.count_index_queue_entries()?;
-            sync.set_dirty_flag(FLAG_INDEX_DIRTY, remaining > 0)?;
-            if remaining == 0 {
-                return Ok(IndexMaintenanceOutcome::Completed { processed: 0 });
-            }
-            return Ok(IndexMaintenanceOutcome::MoreRemaining {
-                processed: 0,
-                remaining: remaining as u64,
-            });
-        }
-
-        let entries = sync.fetch_index_queue(max_items as usize)?;
-        if entries.is_empty() {
-            sync.set_dirty_flag(FLAG_INDEX_DIRTY, false)?;
-            return Ok(IndexMaintenanceOutcome::Completed { processed: 0 });
-        }
-
-        let mut processed_queue_keys = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            match entry {
-                IndexQueueEntry::Reset => {
-                    self.indexer.delete_all_documents()?;
-                }
-                IndexQueueEntry::Upsert { item_id } => {
-                    let item = self
-                        .db
-                        .fetch_items_by_item_ids(&[item_id.clone()])?
-                        .into_iter()
-                        .next();
-                    if let Some(item) = item {
-                        let text = item.searchable_text();
-                        self.indexer
-                            .add_document(&item.item_id, &text, item.timestamp_unix)?;
-                    } else {
-                        self.indexer.delete_document(item_id)?;
-                    }
-                }
-                IndexQueueEntry::Delete { item_id } => {
-                    self.indexer.delete_document(item_id)?;
-                }
-            }
-            processed_queue_keys.push(entry.queue_key());
-        }
-
-        self.indexer.commit()?;
-        sync.remove_index_queue_entries(&processed_queue_keys)?;
-        let remaining = sync.count_index_queue_entries()?;
-        if remaining == 0 {
-            sync.set_dirty_flag(FLAG_INDEX_DIRTY, false)?;
-            return Ok(IndexMaintenanceOutcome::Completed {
-                processed: processed_queue_keys.len() as u64,
-            });
-        }
-
-        sync.set_dirty_flag(FLAG_INDEX_DIRTY, true)?;
-        Ok(IndexMaintenanceOutcome::MoreRemaining {
-            processed: processed_queue_keys.len() as u64,
-            remaining: remaining as u64,
-        })
+        self.drain_index_queue(max_items, None)
     }
 }
 
@@ -1747,7 +1470,17 @@ impl SearchOperation {
     }
 
     pub async fn await_result(&self) -> Result<SearchOutcome, ClipKittyError> {
-        self.completion.wait().await
+        // Each waiter tracks its own observed version. A completion between
+        // reading the value and awaiting changed() is delivered immediately.
+        let mut completion = self.completion.clone();
+        loop {
+            if let Some(result) = completion.borrow_and_update().as_ref() {
+                return result.clone();
+            }
+            completion.changed().await.map_err(|_| {
+                ClipKittyError::IndexError("Search worker exited without a result".into())
+            })?;
+        }
     }
 }
 
@@ -1914,6 +1647,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_completion_reaches_waiting_and_late_observers() {
+        let (finish, completion) = watch::channel(None);
+        let operation = SearchOperation {
+            token: CancellationToken::new(),
+            completion,
+        };
+        let result = Ok(SearchOutcome::Cancelled);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            // Poll both observers before publishing, then close the channel.
+            let (first, second, ()) = tokio::join!(
+                biased;
+                operation.await_result(),
+                operation.await_result(),
+                async {
+                    finish.send(Some(result.clone())).unwrap();
+                    drop(finish);
+                },
+            );
+            assert_eq!(first, result);
+            assert_eq!(second, result);
+            assert_eq!(operation.await_result().await, result);
+        })
+        .await
+        .expect("a search observer missed completion");
+    }
+
+    #[tokio::test]
+    async fn abandoned_search_wakes_observers_with_an_error() {
+        let (finish, completion) = watch::channel(None);
+        let operation = SearchOperation {
+            token: CancellationToken::new(),
+            completion,
+        };
+        let (outcome, ()) = tokio::join!(
+            biased;
+            tokio::time::timeout(std::time::Duration::from_secs(2), operation.await_result()),
+            async { drop(finish) },
+        );
+        assert!(matches!(
+            outcome.unwrap(),
+            Err(ClipKittyError::IndexError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn bookmark_search_filters_prefix_and_contains_matches() {
+        let store = ClipboardStore::new_in_memory().unwrap();
+        let prefix = store.save_text("example".into(), None, None).unwrap();
+        let contains = store.save_text("next".into(), None, None).unwrap();
+        store.add_tag(prefix.clone(), ItemTag::Bookmark).unwrap();
+        store.add_tag(contains.clone(), ItemTag::Bookmark).unwrap();
+        store.save_text("extra".into(), None, None).unwrap();
+        store.save_text("text".into(), None, None).unwrap();
+
+        for query in ["e", "ex", "^ex"] {
+            let result = store
+                .search_filtered(
+                    query.into(),
+                    ItemQueryFilter::Tagged {
+                        tag: ItemTag::Bookmark,
+                    },
+                    ListPresentationProfile::CompactRow,
+                )
+                .await
+                .unwrap();
+            let ids: Vec<_> = result
+                .matches
+                .iter()
+                .map(|m| &m.item_metadata.item_id)
+                .collect();
+            if query == "^ex" {
+                assert_eq!(ids, [&prefix]);
+            } else {
+                assert_eq!(ids, [&prefix, &contains]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_filters_apply_to_browse_short_and_trigram_queries() {
+        use crate::interface::ContentTypeFilter;
+
+        let store = ClipboardStore::new_in_memory().unwrap();
+        let text = store.save_text("needle".into(), None, None).unwrap();
+        let link = store
+            .save_text("https://needle.example.com".into(), None, None)
+            .unwrap();
+        store.add_tag(link.clone(), ItemTag::Bookmark).unwrap();
+
+        for (filter, expected) in [
+            (
+                ItemQueryFilter::ContentType {
+                    content_type: ContentTypeFilter::Text,
+                },
+                text,
+            ),
+            (
+                ItemQueryFilter::Tagged {
+                    tag: ItemTag::Bookmark,
+                },
+                link,
+            ),
+        ] {
+            for query in ["", "ne", "needle"] {
+                let result = store
+                    .search_filtered(query.into(), filter, ListPresentationProfile::CompactRow)
+                    .await
+                    .unwrap();
+                assert_eq!(result.total_count, 1, "{filter:?}, {query:?}");
+                assert_eq!(result.matches[0].item_metadata.item_id, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn suspended_store_rejects_new_searches() {
         let store = ClipboardStore::new_in_memory().unwrap();
         store.prepare_for_suspend();
@@ -1949,7 +1797,215 @@ mod tests {
         reopened.prepare_for_suspend();
     }
 
+    #[test]
+    fn failed_enqueue_rolls_back_the_item_and_sync_records() {
+        let store = ClipboardStore::new_in_memory().unwrap();
+        store
+            .db
+            .get_conn()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_enqueue BEFORE INSERT ON sync_index_queue
+             BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END;",
+            )
+            .unwrap();
+        assert!(store
+            .save_text("must roll back".into(), None, None)
+            .is_err());
+        assert_eq!(store.db.count_items().unwrap(), 0);
+        assert_eq!(store.indexer.num_docs(), 0);
+        let sync = SyncStore::new(&store.db.pool().unwrap());
+        assert!(!sync.has_index_work().unwrap());
+        #[cfg(feature = "sync")]
+        {
+            assert!(store.pending_local_events().unwrap().is_empty());
+            assert!(sync.fetch_all_snapshots().unwrap().is_empty());
+        }
+    }
+
     #[cfg(feature = "sync")]
+    #[test]
+    fn failed_sync_event_keeps_the_original_clip_and_queued_rebuild() {
+        let store = ClipboardStore::new_in_memory().unwrap();
+        let id = store.save_text("original".into(), None, None).unwrap();
+        store.add_tag(id.clone(), ItemTag::Bookmark).unwrap();
+        let original = store.fetch_by_ids(vec![id.clone()]).unwrap();
+        store.enqueue_full_index_rebuild().unwrap();
+        let sync = SyncStore::new(&store.db.pool().unwrap());
+        let queue = sync.fetch_index_queue(10).unwrap();
+        store
+            .db
+            .get_conn()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_event BEFORE INSERT ON sync_events
+             BEGIN SELECT RAISE(ABORT, 'event unavailable'); END;",
+            )
+            .unwrap();
+
+        assert!(store
+            .update_text_item(id.clone(), "changed".into())
+            .is_err());
+        assert!(store.remove_tag(id.clone(), ItemTag::Bookmark).is_err());
+        assert!(store.delete_item(id.clone()).is_err());
+        assert!(store.clear().is_err());
+        assert_eq!(store.fetch_by_ids(vec![id]).unwrap(), original);
+        assert_eq!(sync.fetch_index_queue(10).unwrap(), queue);
+        assert_eq!(store.pending_local_events().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wrong_kind_edits_leave_content_and_events_unchanged() {
+        let store = ClipboardStore::new_in_memory().unwrap();
+        let text = store.save_text("plain text".into(), None, None).unwrap();
+        let image = store
+            .save_image(vec![1, 2], None, None, None, false)
+            .unwrap();
+        let ids = vec![text.clone(), image.clone()];
+        let original = store.fetch_by_ids(ids.clone()).unwrap();
+        assert!(store
+            .update_link_metadata(text.clone(), LinkMetadataState::Pending)
+            .is_err());
+        assert!(store
+            .update_image_description(text, "image".into())
+            .is_err());
+        assert!(store.update_text_item(image, "text".into()).is_err());
+        assert_eq!(store.fetch_by_ids(ids).unwrap(), original);
+        #[cfg(feature = "sync")]
+        assert_eq!(store.pending_local_events().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn writer_contention_preserves_committed_work_across_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("locked.db");
+        let store = ClipboardStore::open_at_path(&path).unwrap();
+        let index =
+            tantivy::Index::open_in_dir(ClipboardStore::index_path_for_database(&path)).unwrap();
+        let writer: tantivy::IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
+
+        let id = store.save_text("recoverable".into(), None, None).unwrap();
+        assert_eq!(store.fetch_by_ids(vec![id.clone()]).unwrap().len(), 1);
+        assert_eq!(store.indexer.num_docs(), 0);
+        assert!(store.process_index_queue(10).is_err());
+        assert!(SyncStore::new(&store.db.pool().unwrap())
+            .has_index_work()
+            .unwrap());
+        #[cfg(feature = "sync")]
+        {
+            assert!(
+                store
+                    .get_sync_device_state("test".into())
+                    .unwrap()
+                    .index_dirty
+            );
+            assert_eq!(store.pending_local_events().unwrap().len(), 1);
+        }
+        store.prepare_for_suspend();
+        writer.wait_merging_threads().unwrap();
+        let reopened = ClipboardStore::open_at_path(&path).unwrap();
+        let result = reopened
+            .search("recoverable".into(), ListPresentationProfile::CompactRow)
+            .await
+            .unwrap();
+        assert_eq!(result.matches.len(), 1);
+        assert_eq!(result.matches[0].item_metadata.item_id, id);
+        assert!(!SyncStore::new(&reopened.db.pool().unwrap())
+            .has_index_work()
+            .unwrap());
+    }
+
+    #[test]
+    fn replay_after_failed_acknowledgement_does_not_duplicate_documents() {
+        let store = ClipboardStore::new_in_memory().unwrap();
+        store
+            .db
+            .get_conn()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_ack BEFORE DELETE ON sync_index_queue
+             BEGIN SELECT RAISE(ABORT, 'ack unavailable'); END;",
+            )
+            .unwrap();
+        store.save_text("committed".into(), None, None).unwrap();
+        assert_eq!(store.indexer.num_docs(), 1);
+        let sync = SyncStore::new(&store.db.pool().unwrap());
+        assert!(sync.has_index_work().unwrap());
+        store
+            .db
+            .get_conn()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_ack;")
+            .unwrap();
+        store.process_index_queue(10).unwrap();
+        assert!(!sync.has_index_work().unwrap());
+        assert_eq!(store.indexer.num_docs(), 1);
+    }
+
+    #[tokio::test]
+    async fn local_edits_are_searchable_during_and_after_a_queued_reset() {
+        let store = ClipboardStore::new_in_memory().unwrap();
+        let id = store.save_text("oldsecret".into(), None, None).unwrap();
+        for i in 0..LOCAL_INDEX_BATCH {
+            store
+                .db
+                .insert_item(&StoredItem::new_text(format!("older clip {i}"), None, None))
+                .unwrap();
+        }
+        store.enqueue_full_index_rebuild().unwrap();
+        store
+            .db
+            .get_conn()
+            .unwrap()
+            .execute("UPDATE sync_index_queue SET updated_at = 0", [])
+            .unwrap();
+        store
+            .update_text_item(id.clone(), "newword".into())
+            .unwrap();
+        let hits = store
+            .search("newword".into(), ListPresentationProfile::CompactRow)
+            .await
+            .unwrap();
+        assert_eq!(hits.matches[0].item_metadata.item_id, id);
+        assert!(store
+            .search("oldsecret".into(), ListPresentationProfile::CompactRow)
+            .await
+            .unwrap()
+            .matches
+            .is_empty());
+        store.enqueue_full_index_rebuild().unwrap();
+        let saved = store.save_text("freshclip".into(), None, None).unwrap();
+        store.process_index_queue(LOCAL_INDEX_BATCH).unwrap();
+        let hits = store
+            .search("freshclip".into(), ListPresentationProfile::CompactRow)
+            .await
+            .unwrap();
+        assert_eq!(hits.matches[0].item_metadata.item_id, saved);
+        assert_eq!(store.indexer.num_docs(), u64::from(LOCAL_INDEX_BATCH) + 2);
+    }
+
+    #[cfg(feature = "sync")]
+    #[test]
+    fn legacy_dirty_flag_without_queue_is_repaired_on_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("legacy.db");
+        let store = ClipboardStore::open_at_path(&path).unwrap();
+        store
+            .db
+            .insert_item(&StoredItem::new_text("unindexed".into(), None, None))
+            .unwrap();
+        SyncStore::new(&store.db.pool().unwrap())
+            .set_dirty_flag("index_dirty", true)
+            .unwrap();
+        store.prepare_for_suspend();
+
+        let reopened = ClipboardStore::open_at_path(&path).unwrap();
+        assert_eq!(reopened.indexer.num_docs(), 1);
+        let sync = SyncStore::new(&reopened.db.pool().unwrap());
+        assert!(!sync.get_dirty_flag("index_dirty").unwrap());
+        assert!(!sync.has_index_work().unwrap());
+    }
+
     #[test]
     fn queued_full_index_rebuild_resets_stale_index_documents() {
         let store = ClipboardStore::new_in_memory().unwrap();
@@ -1968,7 +2024,6 @@ mod tests {
         assert_eq!(store.indexer.num_docs(), 0);
     }
 
-    #[cfg(feature = "sync")]
     #[test]
     fn queued_full_index_rebuild_processes_reset_before_live_upserts() {
         let store = ClipboardStore::new_in_memory().unwrap();

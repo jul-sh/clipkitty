@@ -1,4 +1,5 @@
 @testable import ClipKittyContentServices
+import ClipKittyCore
 import ClipKittyRust
 import ClipKittyStore
 import ImageIO
@@ -13,7 +14,7 @@ final class ImageDescriptionUpdaterTests: TemporaryDirectoryTestCase {
         let threadProbe = VisionDecodeThreadProbe()
 
         let decode = Task { @MainActor in
-            await ImageDescriptionGenerator.decodeVisionInput {
+            await ImageDescriptionGenerator.decodeVisionInput { _ in
                 let isMainThread = Thread.isMainThread
                 threadProbe.record(isMainThread: isMainThread)
                 decodeStarted.fulfill()
@@ -43,12 +44,15 @@ final class ImageDescriptionUpdaterTests: TemporaryDirectoryTestCase {
         let threadProbe = VisionDecodeThreadProbe()
 
         let decode = Task {
-            await ImageDescriptionGenerator.decodeVisionInput {
+            await ImageDescriptionGenerator.decodeVisionInput { cancellation in
                 let isMainThread = Thread.isMainThread
                 threadProbe.record(isMainThread: isMainThread)
                 decodeStarted.fulfill()
                 guard !isMainThread else { return nil }
                 releaseDecode.wait()
+                XCTAssertThrowsError(try cancellation.checkCancellation()) { error in
+                    XCTAssertTrue(error is CancellationError)
+                }
                 decodeFinished.fulfill()
                 return nil
             }
@@ -72,7 +76,7 @@ final class ImageDescriptionUpdaterTests: TemporaryDirectoryTestCase {
     }
 
     func testWorkLimiterKeepsConcurrencyAtOneUntilCancelledWorkActuallyReturns() async {
-        let limiter = ImageDescriptionWorkLimiter(label: "test.image-description.serial.\(UUID())")
+        let limiter = BoundedWorkQueue(label: "test.image-description.serial.\(UUID())", maxConcurrent: 1)
         let probe = ImageDescriptionWorkProbe()
         let firstStarted = expectation(description: "first actual worker started")
         let cancelledCallerReturned = expectation(description: "cancelled caller returned")
@@ -81,7 +85,8 @@ final class ImageDescriptionUpdaterTests: TemporaryDirectoryTestCase {
         defer { releaseFirstWorker.signal() }
 
         let first = Task {
-            await limiter.run(cancellationValue: -1) {
+            await limiter.run { cancellation in
+                cancellation.onCancel { probe.recordCancellation() }
                 probe.begin("first")
                 defer { probe.finish("first") }
                 firstStarted.fulfill()
@@ -92,16 +97,16 @@ final class ImageDescriptionUpdaterTests: TemporaryDirectoryTestCase {
         await fulfillment(of: [firstStarted], timeout: 2)
 
         first.cancel()
-        let firstResult = ImageDescriptionValueProbe<Int>()
         let cancelledCaller = Task {
-            firstResult.record(await first.value)
+            let firstResult = await first.value
+            XCTAssertNil(firstResult)
             cancelledCallerReturned.fulfill()
         }
         await fulfillment(of: [cancelledCallerReturned], timeout: 1)
-        XCTAssertEqual(firstResult.value, -1)
+        XCTAssertEqual(probe.snapshot.cancellationCount, 1)
 
         let second = Task {
-            await limiter.run(cancellationValue: -2) {
+            await limiter.run { _ in
                 probe.begin("second")
                 defer { probe.finish("second") }
                 secondStarted.fulfill()
@@ -110,7 +115,7 @@ final class ImageDescriptionUpdaterTests: TemporaryDirectoryTestCase {
         }
         let secondQueued = await waitUntil {
             let snapshot = limiter.snapshot()
-            return snapshot.hasActiveWork && snapshot.pendingCount == 1
+            return snapshot.activeCount == 1 && snapshot.pendingCount == 1
         }
         XCTAssertTrue(secondQueued)
         XCTAssertEqual(probe.snapshot.activeCount, 1)
@@ -124,11 +129,8 @@ final class ImageDescriptionUpdaterTests: TemporaryDirectoryTestCase {
         _ = await cancelledCaller.value
 
         let drained = await waitUntil {
-            limiter.snapshot() == ImageDescriptionWorkLimiterSnapshot(
-                pendingCount: 0,
-                hasActiveWork: false,
-                isDrainScheduled: false
-            )
+            let snapshot = limiter.snapshot()
+            return snapshot.activeCount == 0 && snapshot.pendingCount == 0
         }
         XCTAssertTrue(drained)
         XCTAssertEqual(probe.snapshot.maximumActiveCount, 1)
@@ -137,14 +139,14 @@ final class ImageDescriptionUpdaterTests: TemporaryDirectoryTestCase {
     }
 
     func testWorkLimiterRemovesCancelledQueuedWorkBeforeExecution() async {
-        let limiter = ImageDescriptionWorkLimiter(label: "test.image-description.queued.\(UUID())")
+        let limiter = BoundedWorkQueue(label: "test.image-description.queued.\(UUID())", maxConcurrent: 1)
         let probe = ImageDescriptionWorkProbe()
         let activeStarted = expectation(description: "active worker started")
         let releaseActiveWorker = DispatchSemaphore(value: 0)
         defer { releaseActiveWorker.signal() }
 
         let active = Task {
-            await limiter.run(cancellationValue: -1) {
+            await limiter.run { _ in
                 probe.begin("active")
                 defer { probe.finish("active") }
                 activeStarted.fulfill()
@@ -155,7 +157,7 @@ final class ImageDescriptionUpdaterTests: TemporaryDirectoryTestCase {
         await fulfillment(of: [activeStarted], timeout: 2)
 
         let queued = Task {
-            await limiter.run(cancellationValue: -2) {
+            await limiter.run { _ in
                 probe.begin("queued")
                 defer { probe.finish("queued") }
                 return 2
@@ -168,36 +170,27 @@ final class ImageDescriptionUpdaterTests: TemporaryDirectoryTestCase {
 
         queued.cancel()
         let queuedResult = await queued.value
-        XCTAssertEqual(queuedResult, -2)
-        XCTAssertEqual(
-            limiter.snapshot(),
-            ImageDescriptionWorkLimiterSnapshot(
-                pendingCount: 0,
-                hasActiveWork: true,
-                isDrainScheduled: true
-            )
-        )
+        XCTAssertNil(queuedResult)
+        XCTAssertEqual(limiter.snapshot().pendingCount, 0)
+        XCTAssertEqual(limiter.snapshot().activeCount, 1)
 
         releaseActiveWorker.signal()
         let activeResult = await active.value
         XCTAssertEqual(activeResult, 1)
-        let drained = await waitUntil { !limiter.snapshot().isDrainScheduled }
+        let drained = await waitUntil { limiter.snapshot().activeCount == 0 }
         XCTAssertTrue(drained)
         XCTAssertEqual(probe.snapshot.startedIDs, ["active"])
         XCTAssertEqual(probe.snapshot.maximumActiveCount, 1)
     }
 
-    func testWorkLimiterPreCancelledCallLeavesNoSubmissionMarker() async {
-        let limiter = ImageDescriptionWorkLimiter(label: "test.image-description.pre-submit.\(UUID())")
+    func testWorkLimiterPreCancelledCallNeverStartsWork() async {
+        let limiter = BoundedWorkQueue(label: "test.image-description.pre-submit.\(UUID())", maxConcurrent: 1)
         let gate = ImageDescriptionAsyncGate()
         let probe = ImageDescriptionWorkProbe()
 
         let operation = Task {
             await gate.wait()
-            return await limiter.run(
-                cancellationValue: -1,
-                onCancel: { probe.recordCancellation() }
-            ) {
+            return await limiter.run { _ in
                 probe.begin("unexpected")
                 probe.finish("unexpected")
                 return 1
@@ -207,17 +200,10 @@ final class ImageDescriptionUpdaterTests: TemporaryDirectoryTestCase {
         await gate.open()
 
         let result = await operation.value
-        XCTAssertEqual(result, -1)
-        XCTAssertEqual(probe.snapshot.cancellationCount, 1)
+        XCTAssertNil(result)
         XCTAssertTrue(probe.snapshot.startedIDs.isEmpty)
-        XCTAssertEqual(
-            limiter.snapshot(),
-            ImageDescriptionWorkLimiterSnapshot(
-                pendingCount: 0,
-                hasActiveWork: false,
-                isDrainScheduled: false
-            )
-        )
+        XCTAssertEqual(limiter.snapshot().pendingCount, 0)
+        XCTAssertEqual(limiter.snapshot().activeCount, 0)
     }
 
     func testVisionInputDownsamplesLargeEncodedDimensionsBeforeDecode() throws {
@@ -462,23 +448,6 @@ private actor ImageDescriptionAsyncGate {
         let pendingWaiters = waiters
         waiters.removeAll()
         pendingWaiters.forEach { $0.resume() }
-    }
-}
-
-private final class ImageDescriptionValueProbe<Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storedValue: Value?
-
-    var value: Value? {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedValue
-    }
-
-    func record(_ value: Value) {
-        lock.lock()
-        storedValue = value
-        lock.unlock()
     }
 }
 

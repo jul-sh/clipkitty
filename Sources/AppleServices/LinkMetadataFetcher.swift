@@ -1,3 +1,4 @@
+import ClipKittyCore
 import ClipKittyRust
 import Foundation
 
@@ -64,272 +65,18 @@ import Foundation
         }
     }
 
-    private final class LinkMetadataAsyncLoad<Value>: @unchecked Sendable {
-        private enum State {
-            case idle
-            case awaiting(CheckedContinuation<Value?, Never>)
-            case finished(Value?)
-            case cancelled
-        }
-
-        private let lock = NSLock()
-        private var state = State.idle
-        private var progress: Progress?
-
-        func value(
-            start: @escaping (@escaping @Sendable (Value?) -> Void) -> Progress?
-        ) async -> Value? {
-            await withCheckedContinuation { continuation in
-                guard install(continuation) else { return }
-                install(start { [self] value in
-                    finish(value)
-                })
-            }
-        }
-
-        func cancel() {
-            let continuation: CheckedContinuation<Value?, Never>?
-            let progress: Progress?
-            lock.lock()
-            switch state {
-            case .idle:
-                state = .cancelled
-                continuation = nil
-            case let .awaiting(waiter):
-                state = .cancelled
-                continuation = waiter
-            case .finished, .cancelled:
-                continuation = nil
-            }
-            progress = self.progress
-            lock.unlock()
-            progress?.cancel()
-            continuation?.resume(returning: nil)
-        }
-
-        private func install(_ continuation: CheckedContinuation<Value?, Never>) -> Bool {
-            let immediateValue: Value??
-            let shouldStart: Bool
-            lock.lock()
-            switch state {
-            case .idle:
-                state = .awaiting(continuation)
-                immediateValue = nil
-                shouldStart = true
-            case let .finished(value):
-                immediateValue = .some(value)
-                shouldStart = false
-            case .cancelled:
-                immediateValue = .some(nil)
-                shouldStart = false
-            case .awaiting:
-                lock.unlock()
-                preconditionFailure("link metadata load installed twice")
-            }
-            lock.unlock()
-            if let immediateValue {
-                continuation.resume(returning: immediateValue)
-            }
-            return shouldStart
-        }
-
-        private func install(_ progress: Progress?) {
-            let shouldCancel: Bool
-            lock.lock()
-            self.progress = progress
-            if case .cancelled = state {
-                shouldCancel = true
-            } else {
-                shouldCancel = false
-            }
-            lock.unlock()
-            if shouldCancel {
-                progress?.cancel()
-            }
-        }
-
-        private func finish(_ value: Value?) {
-            let continuation: CheckedContinuation<Value?, Never>?
-            lock.lock()
-            switch state {
-            case .idle:
-                state = .finished(value)
-                continuation = nil
-            case let .awaiting(waiter):
-                state = .finished(value)
-                continuation = waiter
-            case .finished, .cancelled:
-                continuation = nil
-            }
-            lock.unlock()
-            continuation?.resume(returning: value)
-        }
-    }
-
-    private final class LinkMetadataWorkCancellation: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cancelled = false
-        private var progress: Progress?
-
-        var isCancelled: Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return cancelled
-        }
-
-        func cancel() {
-            let progress: Progress?
-            lock.lock()
-            cancelled = true
-            progress = self.progress
-            lock.unlock()
-            progress?.cancel()
-        }
-
-        func install(_ progress: Progress?) {
-            let shouldCancel: Bool
-            lock.lock()
-            self.progress = progress
-            shouldCancel = cancelled
-            lock.unlock()
-            if shouldCancel {
-                progress?.cancel()
-            }
-        }
-    }
-
-    final class LinkMetadataImageWorkLimiter: @unchecked Sendable {
-        struct Snapshot: Equatable {
-            let activeCount: Int
-            let pendingCount: Int
-            let maximumObservedActiveCount: Int
-        }
-
-        private struct Entry {
-            let id: UUID
-            let cancelPending: @Sendable () -> Void
-            let work: @Sendable () -> Void
-        }
-
-        private let lock = NSLock()
-        private let maximumConcurrentWork: Int
-        private let queue: DispatchQueue
-        private var activeIDs: Set<UUID> = []
-        private var pending: [Entry] = []
-        private var maximumObservedActiveCount = 0
-
-        init(
-            maximumConcurrentWork: Int,
-            queue: DispatchQueue = DispatchQueue(
-                label: "com.clipkitty.link-metadata-image",
-                qos: .utility,
-                attributes: .concurrent
-            )
-        ) {
-            precondition(maximumConcurrentWork > 0)
-            self.maximumConcurrentWork = maximumConcurrentWork
-            self.queue = queue
-        }
-
-        func submit(
-            id: UUID,
-            shouldSubmit: @escaping @Sendable () -> Bool = { true },
-            cancelPending: @escaping @Sendable () -> Void = {},
-            work: @escaping @Sendable () -> Void
-        ) {
-            let entry = Entry(
-                id: id,
-                cancelPending: cancelPending,
-                work: work
-            )
-            var shouldStart = false
-            lock.lock()
-            guard shouldSubmit() else {
-                lock.unlock()
-                cancelPending()
-                return
-            }
-            if activeIDs.count < maximumConcurrentWork {
-                activeIDs.insert(id)
-                maximumObservedActiveCount = max(
-                    maximumObservedActiveCount,
-                    activeIDs.count
-                )
-                shouldStart = true
-            } else {
-                pending.append(entry)
-            }
-            lock.unlock()
-
-            if shouldStart {
-                start(entry)
-            }
-        }
-
-        func cancel(id: UUID) {
-            let cancelPending: (@Sendable () -> Void)?
-            lock.lock()
-            if let index = pending.firstIndex(where: { $0.id == id }) {
-                // Removing the entry releases its Data/processor closure even
-                // if all running codecs remain non-cooperatively wedged.
-                cancelPending = pending.remove(at: index).cancelPending
-            } else {
-                cancelPending = nil
-            }
-            lock.unlock()
-            cancelPending?()
-        }
-
-        func snapshot() -> Snapshot {
-            lock.lock()
-            defer { lock.unlock() }
-            return Snapshot(
-                activeCount: activeIDs.count,
-                pendingCount: pending.count,
-                maximumObservedActiveCount: maximumObservedActiveCount
-            )
-        }
-
-        private func start(_ entry: Entry) {
-            queue.async { [self] in
-                entry.work()
-                complete(id: entry.id)
-            }
-        }
-
-        private func complete(id: UUID) {
-            var next: Entry?
-            lock.lock()
-            activeIDs.remove(id)
-            if !pending.isEmpty {
-                next = pending.removeFirst()
-                if let next {
-                    activeIDs.insert(next.id)
-                    maximumObservedActiveCount = max(
-                        maximumObservedActiveCount,
-                        activeIDs.count
-                    )
-                }
-            }
-            lock.unlock()
-
-            if let next {
-                start(next)
-            }
-        }
-    }
-
     enum LinkMetadataImagePreparer {
         typealias Processor = @Sendable (Data, LinkMetadataImagePolicy) -> Data?
 
-        static let processWideLimiter = LinkMetadataImageWorkLimiter(
-            maximumConcurrentWork: 2
+        static let processWideLimiter = BoundedWorkQueue(
+            label: "com.clipkitty.link-metadata-image",
+            maxConcurrent: 2
         )
 
         static func prepare(
             _ data: Data,
             policy: LinkMetadataImagePolicy = .standard,
-            limiter: LinkMetadataImageWorkLimiter = processWideLimiter,
+            limiter: BoundedWorkQueue = processWideLimiter,
             processor: @escaping Processor = { data, policy in
                 process(data, policy: policy)
             }
@@ -339,33 +86,7 @@ import Foundation
                   data.count <= policy.maximumSourceByteCount
             else { return nil }
 
-            let load = LinkMetadataAsyncLoad<Data>()
-            let id = UUID()
-            return await withTaskCancellationHandler {
-                await load.value { completion in
-                    let cancellation = LinkMetadataWorkCancellation()
-                    let progress = Progress(totalUnitCount: 1)
-                    progress.cancellationHandler = {
-                        cancellation.cancel()
-                        limiter.cancel(id: id)
-                    }
-                    limiter.submit(
-                        id: id,
-                        shouldSubmit: { !cancellation.isCancelled }
-                    ) {
-                        guard !cancellation.isCancelled else {
-                            completion(nil)
-                            return
-                        }
-                        let result = processor(data, policy)
-                        completion(cancellation.isCancelled ? nil : result)
-                        progress.completedUnitCount = 1
-                    }
-                    return progress
-                }
-            } onCancel: {
-                load.cancel()
-            }
+            return await limiter.run { _ in processor(data, policy) }
         }
 
         static func process(
@@ -604,24 +325,7 @@ import Foundation
         }
     }
 
-    private enum LinkMetadataFileLoadResult {
-        case content(Data)
-        case unavailable
-        case oversized
-        case failed
-    }
-
     private enum LinkMetadataImageProviderLoader {
-        private static let unavailableCoercionErrorCode = -1200
-        private static let fileReadLimiter = LinkMetadataImageWorkLimiter(
-            maximumConcurrentWork: 2,
-            queue: DispatchQueue(
-                label: "com.clipkitty.link-metadata-file-read",
-                qos: .utility,
-                attributes: .concurrent
-            )
-        )
-
         static func load(
             from provider: NSItemProvider,
             policy: LinkMetadataImagePolicy = .standard
@@ -636,7 +340,7 @@ import Foundation
             for identifier in identifiers {
                 guard !Task.isCancelled else { return nil }
                 let data: Data?
-                switch await loadFile(
+                switch await ProviderFileReader.load(
                     from: provider,
                     typeIdentifier: identifier,
                     maximumByteCount: policy.maximumSourceByteCount
@@ -663,90 +367,12 @@ import Foundation
             return nil
         }
 
-        private static func loadFile(
-            from provider: NSItemProvider,
-            typeIdentifier: String,
-            maximumByteCount: Int
-        ) async -> LinkMetadataFileLoadResult {
-            guard provider.hasRepresentationConforming(
-                toTypeIdentifier: typeIdentifier,
-                fileOptions: []
-            ) else { return .unavailable }
-
-            return await load { completion in
-                let cancellation = LinkMetadataWorkCancellation()
-                let readID = UUID()
-                let progress = Progress(totalUnitCount: 1)
-                progress.cancellationHandler = {
-                    cancellation.cancel()
-                    fileReadLimiter.cancel(id: readID)
-                }
-                let providerProgress = provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, error in
-                    guard !cancellation.isCancelled else {
-                        completion(.failed)
-                        return
-                    }
-                    guard let url else {
-                        let cocoaError = error as NSError?
-                        let unavailable = cocoaError?.domain == NSItemProvider.errorDomain
-                            && cocoaError?.code == unavailableCoercionErrorCode
-                        completion(unavailable ? .unavailable : .failed)
-                        return
-                    }
-                    // The provider owns this temporary URL only for the
-                    // callback. Open it here, then keep the descriptor alive so
-                    // the bounded seek/read can run away from the UI actor.
-                    guard let handle = try? FileHandle(forReadingFrom: url) else {
-                        completion(.failed)
-                        return
-                    }
-                    fileReadLimiter.submit(
-                        id: readID,
-                        shouldSubmit: { !cancellation.isCancelled },
-                        cancelPending: { try? handle.close() }
-                    ) {
-                        completion(readFile(
-                            from: handle,
-                            maximumByteCount: maximumByteCount,
-                            cancellation: cancellation
-                        ))
-                    }
-                }
-                cancellation.install(providerProgress)
-                return progress
-            } ?? .failed
-        }
-
-        private static func readFile(
-            from handle: FileHandle,
-            maximumByteCount: Int,
-            cancellation: LinkMetadataWorkCancellation
-        ) -> LinkMetadataFileLoadResult {
-            defer { try? handle.close() }
-            guard maximumByteCount >= 0,
-                  !cancellation.isCancelled
-            else { return .oversized }
-            do {
-                let size = try handle.seekToEnd()
-                guard size <= UInt64(maximumByteCount),
-                      !cancellation.isCancelled
-                else { return .oversized }
-                try handle.seek(toOffset: 0)
-                let limit = maximumByteCount == Int.max ? Int.max : maximumByteCount + 1
-                let data = try handle.read(upToCount: limit) ?? Data()
-                guard !cancellation.isCancelled else { return .failed }
-                return data.count <= maximumByteCount ? .content(data) : .oversized
-            } catch {
-                return .failed
-            }
-        }
-
         private static func loadData(
             from provider: NSItemProvider,
             typeIdentifier: String,
             maximumByteCount: Int
         ) async -> Data? {
-            guard let data: Data = await load(start: { completion in
+            guard let data: Data = await withCancellableProgress({ completion in
                 provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
                     completion(data)
                 }
@@ -754,17 +380,6 @@ import Foundation
                 data.count <= maximumByteCount
             else { return nil }
             return data
-        }
-
-        private static func load<Value>(
-            start: @escaping (@escaping @Sendable (Value?) -> Void) -> Progress?
-        ) async -> Value? {
-            let load = LinkMetadataAsyncLoad<Value>()
-            return await withTaskCancellationHandler {
-                await load.value(start: start)
-            } onCancel: {
-                load.cancel()
-            }
         }
     }
 

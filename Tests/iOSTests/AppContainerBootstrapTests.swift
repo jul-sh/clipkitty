@@ -262,7 +262,7 @@ final class AppContainerBootstrapTests: TemporaryDirectoryTestCase {
 
         XCTAssertTrue(foregroundTask.isCancelled)
         XCTAssertEqual(appState.contentRevision, 1)
-        guard case .idle = appState.viewModel.contentState else {
+        guard case .suspended(_, nil) = appState.viewModel.contentState else {
             return XCTFail("Reconciliation must not start browser work on the outgoing session")
         }
     }
@@ -279,7 +279,7 @@ final class AppContainerBootstrapTests: TemporaryDirectoryTestCase {
         appState.refreshFeed()
 
         XCTAssertEqual(appState.contentRevision, 1)
-        guard case .idle = appState.viewModel.contentState else {
+        guard case .suspended(_, nil) = appState.viewModel.contentState else {
             return XCTFail("A suspended refresh must not start BrowserViewModel work")
         }
     }
@@ -399,7 +399,7 @@ final class AppContainerBootstrapTests: TemporaryDirectoryTestCase {
         XCTAssertTrue(observedCancellation)
         XCTAssertEqual(startedItemIDs, [firstItemID])
         XCTAssertEqual(appState.contentRevision, 1)
-        guard case .idle = appState.viewModel.contentState else {
+        guard case .suspended(_, nil) = appState.viewModel.contentState else {
             return XCTFail("A suspended description commit must not start browser work")
         }
     }
@@ -712,7 +712,7 @@ final class AppContainerBootstrapTests: TemporaryDirectoryTestCase {
         let url = "https://example.com/older-shared-link"
         let saved = await container.repository.saveText(text: url, sourceApp: "Share Sheet", sourceAppBundleId: nil)
         let id = try saved.get()
-        let failed = await container.repository.updateLinkMetadata(itemId: id, title: "", description: nil, imageData: nil)
+        let failed = await container.repository.updateLinkMetadata(itemId: id, state: .failed)
         try failed.get()
 
         let fetcher = LinkMetadataFetcher(driverFactory: {

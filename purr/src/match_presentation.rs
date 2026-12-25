@@ -176,6 +176,20 @@ pub(crate) struct HighlightAnalysisCache {
 }
 
 impl HighlightAnalysisCache {
+    pub(crate) fn clear(&self) {
+        *self.state.lock() = HighlightAnalysisCacheState::default();
+    }
+
+    pub(crate) fn remove(&self, item_id: &str) {
+        let mut state = self.state.lock();
+        for entries in state.entries_by_query.values_mut() {
+            entries.remove(item_id);
+        }
+        for contexts in state.match_contexts_by_query.values_mut() {
+            contexts.remove(item_id);
+        }
+    }
+
     fn normalized_query(query: &str) -> Option<String> {
         let trimmed = query.trim();
         if trimmed.is_empty() {

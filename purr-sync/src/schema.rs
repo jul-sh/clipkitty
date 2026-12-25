@@ -102,11 +102,17 @@ fn migrate_sync_index_queue_if_needed(conn: &rusqlite::Connection) -> SyncResult
     Ok(())
 }
 
+/// Local-only builds need the search queue without the CloudKit event log.
+pub fn setup_index_queue(conn: &rusqlite::Connection) -> SyncResult<()> {
+    migrate_sync_index_queue_if_needed(conn)?;
+    create_sync_index_queue(conn)
+}
+
 /// Create all sync tables on the given connection.
 /// Called by the host crate during database initialization.
 pub fn setup_sync_schema(conn: &rusqlite::Connection) -> SyncResult<()> {
     reset_pre_release_sync_schema_if_needed(conn)?;
-    migrate_sync_index_queue_if_needed(conn)?;
+    setup_index_queue(conn)?;
 
     conn.execute_batch(
         r#"
@@ -191,7 +197,6 @@ pub fn setup_sync_schema(conn: &rusqlite::Connection) -> SyncResult<()> {
         );
         "#,
     )?;
-    create_sync_index_queue(conn)?;
 
     // Idempotent migration for existing databases: add checkpoint upload columns.
     let _ = conn.execute(

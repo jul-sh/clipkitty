@@ -6,6 +6,37 @@ import XCTest
 
 @MainActor
 final class BrowserPreviewBehaviorTests: XCTestCase {
+    func testSelectingPendingLinkConsultsCurrentPreviewSetting() async {
+        let client = MockBrowserStoreClient()
+        let url = "https://example.com"
+        let match = makeMatch(id: "link", excerpt: url)
+        client.enqueueSearchResponse(BrowserSearchResponse(
+            request: SearchRequest(text: "", filter: .all),
+            items: [match],
+            firstItem: ClipboardItem(itemMetadata: match.itemMetadata, content: .link(url: url, metadataState: .pending)),
+            totalCount: 1
+        ))
+        var enabled = false
+        let viewModel = BrowserViewModel(
+            client: client,
+            shouldGenerateLinkPreviews: { enabled },
+            onSelect: { _, _ in },
+            onCopyOnly: { _, _ in },
+            onDismiss: {}
+        )
+        viewModel.onAppear(initialSearchQuery: "")
+        let selected = await settle { viewModel.selectedItem != nil }
+        XCTAssertTrue(selected)
+        viewModel.select(itemId: "link", origin: .click)
+        await flushMainActor()
+        XCTAssertTrue(client.linkMetadataRequests.isEmpty)
+
+        enabled = true
+        viewModel.select(itemId: "link", origin: .click)
+        await settle { !client.linkMetadataRequests.isEmpty }
+        XCTAssertEqual(client.linkMetadataRequests, ["link"])
+    }
+
     func testStalePreviewCompletionDoesNotOverwriteNewerSelection() async {
         let client = MockBrowserStoreClient()
         client.enqueueSearchResponse(BrowserSearchResponse(
@@ -17,6 +48,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -58,6 +90,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
         ))
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -91,6 +124,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
         let item = makeItem(id: "1", text: "alpha beta")
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -137,6 +171,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
         let item = makeItem(id: "1", text: "alpha beta")
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -175,6 +210,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
         let item = makeItem(id: "1", text: "alpha beta")
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -231,6 +267,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -298,6 +335,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -343,6 +381,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -379,13 +418,14 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
         )
 
         viewModel.onAppear(initialSearchQuery: "")
-        await flushMainActor()
+        await settle { viewModel.selectedItem?.itemMetadata.itemId == "1" }
         XCTAssertEqual(viewModel.selectedItem?.itemMetadata.itemId, "1")
         XCTAssertNil(viewModel.previewDecoration)
 
@@ -403,8 +443,8 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
         XCTAssertEqual(viewModel.selectedItem?.itemMetadata.itemId, "1")
         XCTAssertNil(viewModel.previewDecoration)
 
-        try? await Task.sleep(for: .milliseconds(75))
-        await flushMainActor()
+        let pending = await settle { client.pendingSearchCount == 1 }
+        XCTAssertTrue(pending)
 
         client.resumeSearch(with: BrowserSearchResponse(
             request: SearchRequest(text: "al", filter: .all),
@@ -412,7 +452,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
             firstItem: item,
             totalCount: 1
         ))
-        await flushMainActor()
+        await settle { !client.loadPreviewDecorationRequests.isEmpty }
 
         guard case let .selected(selectedItemState) = viewModel.selection else {
             return XCTFail("Expected selected item to stay visible while highlighted preview payload is pending")
@@ -430,8 +470,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
             query: "al",
             with: makePreviewPayload(item: item, decoration: decoration)
         )
-        await flushMainActor()
-        await flushMainActor()
+        await settle { viewModel.previewDecoration == decoration }
 
         XCTAssertEqual(viewModel.selectedItem?.itemMetadata.itemId, "1")
         XCTAssertEqual(viewModel.previewDecoration, decoration)
@@ -445,6 +484,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -498,6 +538,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -572,6 +613,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -623,6 +665,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
         let client = MockBrowserStoreClient()
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -665,6 +708,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -694,6 +738,7 @@ final class BrowserPreviewBehaviorTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}

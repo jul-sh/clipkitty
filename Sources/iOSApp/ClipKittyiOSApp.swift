@@ -906,6 +906,9 @@ final class AppState {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.container.pruneToStorageLimit()
+            if !Task.isCancelled {
+                _ = await self.container.repository.resumeIndexMaintenance()
+            }
             // Pruning can commit after the first visible search has already
             // completed, and repository work reports its authoritative result
             // even when terminal cancellation arrived while it was in flight.

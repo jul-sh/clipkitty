@@ -10,6 +10,7 @@ final class BrowserSearchLifecycleTests: XCTestCase {
         let client = MockBrowserStoreClient()
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -49,6 +50,7 @@ final class BrowserSearchLifecycleTests: XCTestCase {
         let client = MockBrowserStoreClient()
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -59,10 +61,12 @@ final class BrowserSearchLifecycleTests: XCTestCase {
         XCTAssertEqual(client.startedSearchRequests.count, 1)
 
         viewModel.prepareForSuspension()
+        viewModel.updateSearchText("should not search")
+        viewModel.handleContentRevisionChange(1, isPanelVisible: false)
         await flushMainActor()
 
         try? await Task.sleep(for: .milliseconds(300))
-        guard case .loading(_, _, .runningWaitingForSpinner) = viewModel.contentState else {
+        guard case .suspended(_, nil) = viewModel.contentState else {
             return XCTFail("A cancelled search timer must not promote the suspended state")
         }
 
@@ -82,6 +86,7 @@ final class BrowserSearchLifecycleTests: XCTestCase {
         let client = MockBrowserStoreClient()
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -113,10 +118,47 @@ final class BrowserSearchLifecycleTests: XCTestCase {
         }
     }
 
+    func testRepeatedCancellationStopsUntilExplicitRetry() async {
+        let client = MockBrowserStoreClient()
+        let viewModel = BrowserViewModel(
+            client: client,
+            shouldGenerateLinkPreviews: { false },
+            onSelect: { _, _ in },
+            onCopyOnly: { _, _ in },
+            onDismiss: {}
+        )
+
+        viewModel.onAppear(initialSearchQuery: "")
+        for _ in 0 ..< 2 {
+            guard await settle(until: { client.pendingSearchCount == 1 }) else {
+                return XCTFail("Expected a pending search")
+            }
+            client.cancelNextSearch()
+        }
+        let failed = await settle {
+            if case .failed = viewModel.contentState { return true }
+            return false
+        }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(client.startedSearchRequests.count, 2)
+
+        client.enqueueSearchResponse(BrowserSearchResponse(
+            request: SearchRequest(text: "", filter: .all), items: [], firstItem: nil, totalCount: 0
+        ))
+        viewModel.retryFailedSearch()
+        let loaded = await settle {
+            if case .loaded = viewModel.contentState { return true }
+            return false
+        }
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(client.startedSearchRequests.count, 3)
+    }
+
     func testSearchSpinnerTracksTheRunningSearchPhase() async {
         let client = MockBrowserStoreClient()
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -150,6 +192,7 @@ final class BrowserSearchLifecycleTests: XCTestCase {
         let client = MockBrowserStoreClient()
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -200,6 +243,7 @@ final class BrowserSearchLifecycleTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -252,6 +296,7 @@ final class BrowserSearchLifecycleTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -302,6 +347,7 @@ final class BrowserSearchLifecycleTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -351,6 +397,7 @@ final class BrowserSearchLifecycleTests: XCTestCase {
 
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -373,6 +420,7 @@ final class BrowserSearchLifecycleTests: XCTestCase {
         let client = MockBrowserStoreClient()
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}
@@ -392,6 +440,7 @@ final class BrowserSearchLifecycleTests: XCTestCase {
         let client = MockBrowserStoreClient()
         let viewModel = BrowserViewModel(
             client: client,
+            shouldGenerateLinkPreviews: { false },
             onSelect: { _, _ in },
             onCopyOnly: { _, _ in },
             onDismiss: {}

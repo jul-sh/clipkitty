@@ -11,6 +11,52 @@ public enum BrowserSuspensionWork: Sendable {
     case awaiting(Task<Void, Never>)
 }
 
+/// A superseded task can finish after its replacement has started. Only the
+/// current task owns the slot and can clear it.
+@MainActor
+private final class TaskSlot {
+    private var current: (id: UUID, task: Task<Void, Never>)?
+
+    func replace(_ work: @escaping @MainActor () async -> Void) {
+        cancel()
+        let id = UUID()
+        let task = Task { [weak self] in
+            defer {
+                if self?.current?.id == id { self?.current = nil }
+            }
+            guard !Task.isCancelled else { return }
+            await work()
+        }
+        current = (id, task)
+    }
+
+    func cancel() {
+        current?.task.cancel()
+        current = nil
+    }
+}
+
+/// Keep one payload per item whether it came from prefetch, selection or
+/// highlight resolution. A bounded window limits retention during navigation.
+private struct PreviewCache {
+    private let capacity = 32
+    private var payloads: [PreviewPayload] = []
+
+    subscript(itemId: String) -> PreviewPayload? {
+        payloads.first { $0.item.itemMetadata.itemId == itemId }
+    }
+
+    mutating func insert(_ payload: PreviewPayload) {
+        remove(payload.item.itemMetadata.itemId)
+        if payloads.count == capacity { payloads.removeFirst() }
+        payloads.append(payload)
+    }
+
+    mutating func remove(_ itemId: String) {
+        payloads.removeAll { $0.item.itemMetadata.itemId == itemId }
+    }
+}
+
 @MainActor
 @Observable
 public final class BrowserViewModel {
@@ -33,6 +79,9 @@ public final class BrowserViewModel {
     private struct SearchContext: Equatable {
         let request: SearchRequest
         let targetContentRevision: Int
+
+        enum Attempt { case initial, retry }
+        var attempt: Attempt = .initial
     }
 
     private enum SearchExecution {
@@ -59,17 +108,6 @@ public final class BrowserViewModel {
             }
         }
 
-        /// Whether a search that predates a just-committed mutation could still
-        /// land and overwrite an optimistic update.
-        var isInFlight: Bool {
-            switch self {
-            case .idle:
-                return false
-            case .debouncing, .running:
-                return true
-            }
-        }
-
         mutating func cancel() {
             switch self {
             case .idle:
@@ -92,7 +130,13 @@ public final class BrowserViewModel {
 
     private enum MutationExecution {
         case idle
-        case running(Task<Void, Never>)
+        case pendingDelete(id: UUID, timer: Task<Void, Never>)
+        case running(id: UUID, precedingDeletes: [String], task: Task<Void, Never>)
+    }
+
+    private enum MutationAdmission {
+        case blocked
+        case ready(afterDeleting: [String])
     }
 
     private enum TextSaveCompletion {
@@ -112,28 +156,37 @@ public final class BrowserViewModel {
         let searchRequest: SearchRequest
     }
 
-    private var searchExecution: SearchExecution = .idle
-    private var activePreviewRequest: PreviewRequest?
-    private var previewTask: Task<Void, Never>?
-    private var prefetchTask: Task<Void, Never>?
-    private var previewSpinnerTask: Task<Void, Never>?
-    #if ENABLE_LINK_PREVIEWS
-        private var metadataTask: Task<Void, Never>?
-    #endif
-    private var matchedExcerptTasks: [String: Task<Void, Never>] = [:]
-    private var pendingMatchedExcerptItemIds: Set<String> = []
-    private var pendingFilterSurfaceTask: Task<Void, Never>?
-    private var pendingDeleteTask: Task<Void, Never>?
-    /// The fetch behind a copy/paste of an item that is neither selected nor
-    /// prefetched. Owned so suspension can cancel it: its continuation writes
-    /// the system pasteboard, which must not happen after the UI stood down.
-    private var itemActionTask: Task<Void, Never>?
-    private var mutationExecution: MutationExecution = .idle
-    private var queryGeneration = 0
-    private var selectionGeneration = 0
-    private var hasAppliedInitialSearch = false
-    private var latestKnownContentRevision = 0
-    private var lastLoadedContentRevision: Int?
+    private struct PreviewExecution {
+        let request: PreviewRequest
+        var load: Task<Void, Never>?
+        var prefetch: Task<Void, Never>?
+        var spinner: Task<Void, Never>?
+        #if ENABLE_LINK_PREVIEWS
+            var metadata: Task<Void, Never>?
+        #endif
+
+        func cancel() {
+            load?.cancel()
+            prefetch?.cancel()
+            spinner?.cancel()
+            #if ENABLE_LINK_PREVIEWS
+                metadata?.cancel()
+            #endif
+        }
+    }
+
+    @ObservationIgnored private var searchExecution: SearchExecution = .idle
+    @ObservationIgnored private var previewExecution: PreviewExecution?
+    @ObservationIgnored private var previewCache = PreviewCache()
+    @ObservationIgnored private var matchedExcerptTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingMatchedExcerptItemIds: Set<String> = []
+    private let pendingFilterSurface = TaskSlot()
+    private let itemAction = TaskSlot()
+    @ObservationIgnored private var mutationExecution: MutationExecution = .idle
+    @ObservationIgnored private var queryGeneration = 0
+    @ObservationIgnored private var selectionGeneration = 0
+    @ObservationIgnored private var latestKnownContentRevision = 0
+    @ObservationIgnored private var lastLoadedContentRevision: Int?
 
     public private(set) var contentState: BrowserContentState = .idle(request: SearchRequest(text: "", filter: .all))
     public private(set) var selectionState: SelectionState = .none
@@ -142,9 +195,7 @@ public final class BrowserViewModel {
     public private(set) var mutationState: MutationState = .idle
     public private(set) var editSession: PreviewEditSession = .inactive
     public private(set) var resolvedMatchedExcerptsByItemId: [String: MatchedExcerpt] = [:]
-    private var previewPayloadsByItemId: [String: PreviewPayload] = [:]
     public private(set) var hasUserNavigated = false
-    public private(set) var prefetchCache: [String: ClipboardItem] = [:]
     public private(set) var itemIds: [String] = []
     public private(set) var displayRows: [DisplayRow] = []
     private var itemIndexById: [String: Int] = [:]
@@ -153,7 +204,7 @@ public final class BrowserViewModel {
         client: BrowserStoreClient,
         filterCatalog: BrowserFilterCatalog = BrowserFilterCatalog(includesFileItems: false),
         initialFilter: BrowserFilterKind = .all,
-        shouldGenerateLinkPreviews: @escaping @MainActor () -> Bool = { true },
+        shouldGenerateLinkPreviews: @escaping @MainActor () -> Bool,
         onSelect: @escaping (String, ClipboardContent) -> Void,
         onCopyOnly: @escaping (String, ClipboardContent) -> Void,
         onDismiss: @escaping () -> Void,
@@ -281,19 +332,23 @@ public final class BrowserViewModel {
 
     public func onAppear(initialSearchQuery: String, contentRevision: Int = 0) {
         latestKnownContentRevision = max(latestKnownContentRevision, contentRevision)
-        guard !hasAppliedInitialSearch else { return }
-        startInitialSearch(initialSearchQuery: initialSearchQuery, targetContentRevision: latestKnownContentRevision)
+        switch contentState {
+        case .idle:
+            startInitialSearch(initialSearchQuery: initialSearchQuery)
+        case let .suspended(request, _):
+            submitSearch(request: request, targetContentRevision: latestKnownContentRevision)
+        case .loading, .loaded, .failed:
+            break
+        }
     }
 
     public func handleDisplayReset(initialSearchQuery: String, contentRevision: Int = 0) {
+        if case .suspended = contentState { return }
         flushPendingDelete()
         cancelInFlightWork()
         latestKnownContentRevision = max(latestKnownContentRevision, contentRevision)
         lastLoadedContentRevision = nil
         hasUserNavigated = false
-        prefetchCache.removeAll()
-        previewPayloadsByItemId.removeAll()
-        resolvedMatchedExcerptsByItemId.removeAll()
         overlayState = .none
         resetMutationStateUnlessInFlight()
         if case .saving = mutationState {
@@ -307,22 +362,21 @@ public final class BrowserViewModel {
         setDisplayedSelection(.none)
         // Preserve displayed content so the fresh search can enter `.loading(previous:)`
         // instead of flashing the empty state while the new results are loading.
-        hasAppliedInitialSearch = false
-        startInitialSearch(initialSearchQuery: initialSearchQuery, targetContentRevision: contentRevision)
+        startInitialSearch(initialSearchQuery: initialSearchQuery)
     }
 
     @discardableResult
     public func prepareForSuspension() -> BrowserSuspensionWork {
+        // Close the read side before flushing pending writes. A write that
+        // finishes during suspension must never start a search on this store.
+        contentState = .suspended(request: contentState.request, previous: displayedContent)
+        lastLoadedContentRevision = nil
         flushPendingDelete()
         cancelInFlightWork()
+        previewCache = PreviewCache()
         dismissSnackbarNotification()
         overlayState = .none
         resetMutationStateUnlessInFlight()
-        if case .saving = mutationState {
-            // Preserve the draft until the in-flight write settles.
-        } else {
-            editSession = .inactive
-        }
         hasUserNavigated = false
         // A stale user-chosen `.suggestion` keyboard target must not survive a
         // hide/show cycle; the suggestion itself stays valid for the request.
@@ -332,7 +386,7 @@ public final class BrowserViewModel {
         switch mutationExecution {
         case .idle:
             return .quiescent
-        case let .running(task):
+        case let .pendingDelete(_, task), let .running(_, _, task):
             return .awaiting(task)
         }
     }
@@ -341,9 +395,8 @@ public final class BrowserViewModel {
     /// about to reset or suspend, so an optimistic delete is never dropped on
     /// the floor with the item silently resurrecting later.
     private func flushPendingDelete() {
-        guard case .deleting(.pending) = mutationState else { return }
-        pendingDeleteTask?.cancel()
-        pendingDeleteTask = nil
+        guard case let .pendingDelete(_, task) = mutationExecution else { return }
+        task.cancel()
         commitPendingDelete()
     }
 
@@ -371,11 +424,12 @@ public final class BrowserViewModel {
     ) {
         latestKnownContentRevision = max(latestKnownContentRevision, contentRevision)
         guard isPanelVisible else { return }
-        guard hasAppliedInitialSearch else {
+        switch contentState {
+        case .idle, .suspended:
             onAppear(initialSearchQuery: initialSearchQuery, contentRevision: latestKnownContentRevision)
-            return
+        case .loading, .loaded, .failed:
+            refreshCurrentRequestIfStale()
         }
-        refreshCurrentRequestIfStale()
     }
 
     public func dismiss() {
@@ -433,7 +487,7 @@ public final class BrowserViewModel {
                 // The chip sits above the list: Up stays put, Down hands the
                 // keyboard to the FIRST row — a nonzero selection preserved
                 // across the query transition must not swallow the handoff.
-                guard offset > 0 else { return }
+                guard offset > 0, !itemIds.isEmpty else { return }
                 pendingFilterState = .suggested(suggestion, keyboardTarget: .results)
                 hasUserNavigated = true
                 if selectedIndex != 0, let firstItemId = itemIds.first {
@@ -466,6 +520,7 @@ public final class BrowserViewModel {
     }
 
     public func select(itemId: String, origin: SelectionOrigin) {
+        if case .suspended = contentState { return }
         let signpostID = OSSignpostID(log: poi)
         os_signpost(.begin, log: poi, name: "select", signpostID: signpostID, "itemId=%{public}s origin=%{public}s", itemId, String(describing: origin))
         defer { os_signpost(.end, log: poi, name: "select", signpostID: signpostID) }
@@ -500,6 +555,7 @@ public final class BrowserViewModel {
     }
 
     public func confirmSelection() {
+        itemAction.cancel()
         switch keyboardTarget {
         case .pendingFilterChip:
             applyPendingFilterSuggestion()
@@ -514,6 +570,7 @@ public final class BrowserViewModel {
     }
 
     public func copyOnlySelection() {
+        itemAction.cancel()
         guard let item = selectedItem else { return }
         performSelectedItemAction(item, handler: onCopyOnly)
     }
@@ -531,6 +588,7 @@ public final class BrowserViewModel {
         _ item: ClipboardItem,
         handler: @escaping (String, ClipboardContent) -> Void
     ) {
+        if case .suspended = contentState { return }
         let itemId = item.itemMetadata.itemId
         switch editSession {
         case let .dirty(dirtyItemId, draft) where dirtyItemId == itemId:
@@ -545,6 +603,7 @@ public final class BrowserViewModel {
     }
 
     public func loadMatchedExcerptsForItems(_ ids: [String]) {
+        if case .suspended = contentState { return }
         guard displayedContent != nil else { return }
         let request = contentState.request
 
@@ -616,6 +675,7 @@ public final class BrowserViewModel {
     /// tests observe the same deterministic sequence the caller supplied.
     @discardableResult
     public func deleteItems(itemIds: [String]) -> Bool {
+        if case .suspended = contentState { return false }
         var seenItemIds = Set<String>()
         let uniqueItemIds = itemIds.filter { itemId in
             !itemId.isEmpty && seenItemIds.insert(itemId).inserted
@@ -627,8 +687,6 @@ public final class BrowserViewModel {
             let alreadyPendingItemIds = Set(prev.deletedItemIds)
             let newItemIds = uniqueItemIds.filter { !alreadyPendingItemIds.contains($0) }
             guard !newItemIds.isEmpty else { return false }
-            pendingDeleteTask?.cancel()
-            cancelPreviewWork()
             prev.deletedItemIds.append(contentsOf: newItemIds)
             mutationState = .deleting(.pending(prev))
             applyOptimisticDelete(itemIds: newItemIds)
@@ -643,7 +701,6 @@ public final class BrowserViewModel {
 
         let contentSnapshot = displayedContent
         let selectionSnapshot = selectionState
-        cancelPreviewWork()
         let transaction = DeleteTransaction(
             deletedItemIds: uniqueItemIds,
             contentSnapshot: contentSnapshot,
@@ -659,21 +716,23 @@ public final class BrowserViewModel {
     }
 
     private func scheduleDeleteCommit() {
-        pendingDeleteTask?.cancel()
+        if case let .pendingDelete(_, task) = mutationExecution { task.cancel() }
+        guard case let .deleting(.pending(transaction)) = mutationState else { return }
+        let id = transaction.id
         let delay = deleteCommitDelay
-        pendingDeleteTask = Task { [weak self] in
+        mutationExecution = .pendingDelete(id: id, timer: Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                self?.commitPendingDelete()
-            }
-        }
+            guard !Task.isCancelled, let self,
+                  case let .pendingDelete(current, _) = self.mutationExecution, current == id
+            else { return }
+            self.commitPendingDelete()
+        })
     }
 
     public func undoPendingDelete() {
         guard case let .deleting(.pending(transaction)) = mutationState else { return }
-        pendingDeleteTask?.cancel()
-        pendingDeleteTask = nil
+        if case let .pendingDelete(_, task) = mutationExecution { task.cancel() }
+        mutationExecution = .idle
         dismissSnackbarNotification()
         mutationState = .idle
         if queryGeneration == transaction.queryGeneration,
@@ -688,13 +747,24 @@ public final class BrowserViewModel {
         refreshCurrentRequestAfterMutation()
     }
 
-    public func clearAll() {
+    /// A new write ends the undo window. Run both writes in the same task
+    /// so suspension can join them and no intermediate search sees stale rows.
+    private func admitMutation() -> MutationAdmission {
+        if case .suspended = contentState { return .blocked }
         switch mutationState {
         case .idle, .failed:
-            break
-        case .saving, .deleting, .tagging, .clearing:
-            return
+            return .ready(afterDeleting: [])
+        case let .deleting(.pending(transaction)):
+            if case let .pendingDelete(_, timer) = mutationExecution { timer.cancel() }
+            dismissSnackbarNotification()
+            return .ready(afterDeleting: transaction.deletedItemIds)
+        case .saving, .deleting(.committing), .tagging, .clearing:
+            return .blocked
         }
+    }
+
+    public func clearAll() {
+        guard case let .ready(deletes) = admitMutation() else { return }
 
         editSession = .inactive
         cancelPreviewWork()
@@ -713,24 +783,39 @@ public final class BrowserViewModel {
         ))
         resolvedMatchedExcerptsByItemId.removeAll()
         rebuildDisplayedRows()
-        previewPayloadsByItemId.removeAll()
-        prefetchCache.removeAll()
+        previewCache = PreviewCache()
 
-        mutationExecution = .running(Task { [weak self] in
-            guard let self else { return }
-            let result = await self.client.clear()
-            await MainActor.run {
-                self.mutationExecution = .idle
-                guard case let .clearing(current) = self.mutationState,
-                      current.id == transaction.id
-                else { return }
-                switch result {
-                case .success:
-                    self.mutationState = .idle
-                    self.refreshCurrentRequestAfterMutation()
-                case let .failure(error):
-                    self.restoreClearFailure(transactionID: transaction.id, error: error)
-                }
+        runMutation(id: transaction.id, afterDeleting: deletes) { client in
+            await client.clear()
+        } complete: { model, result in
+            switch result {
+            case .success:
+                model.mutationState = .idle
+                model.refreshCurrentRequestAfterMutation()
+            case let .failure(error):
+                model.mutationState = .failed(ActionFailure(message: error.localizedDescription))
+                model.refreshCurrentRequestAfterMutation(discardSelectedPayload: true)
+            }
+        }
+    }
+
+    /// Suspension joins the write even if the view disappears. Only the
+    /// operation that installed the task may commit its completion.
+    private func runMutation<Output>(
+        id: UUID,
+        afterDeleting deletes: [String] = [],
+        work: @escaping @MainActor (BrowserStoreClient) async -> Output,
+        complete: @escaping @MainActor (BrowserViewModel, Output) -> Void
+    ) {
+        mutationExecution = .running(id: id, precedingDeletes: deletes, task: Task { [weak self, client] in
+            let deleteFailure = await Self.persistDeletes(deletes, client: client)
+            let result = await work(client)
+            guard let self, case let .running(current, _, _) = self.mutationExecution,
+                  current == id else { return }
+            self.mutationExecution = .idle
+            complete(self, result)
+            if let deleteFailure, case .idle = self.mutationState {
+                self.mutationState = .failed(deleteFailure)
             }
         })
     }
@@ -836,18 +921,12 @@ public final class BrowserViewModel {
     private func beginCurrentEditSave(followUp: TextSaveFollowUp) {
         guard case let .dirty(id, editedText) = editSession else { return }
 
-        switch mutationState {
-        case .idle, .failed:
-            break
-        case .saving, .deleting, .tagging, .clearing:
-            return
-        }
-
         // A dirty draft can survive navigation to another row. Only the row
         // that owns the draft may commit it, otherwise metadata from the
         // current selection could be paired with the wrong item identifier.
         guard let selectedItemState,
-              selectedItemState.item.itemMetadata.itemId == id
+              selectedItemState.item.itemMetadata.itemId == id,
+              case let .ready(deletes) = admitMutation()
         else {
             return
         }
@@ -856,17 +935,9 @@ public final class BrowserViewModel {
         cancelPreviewWork()
         let updatedContent = ClipboardContent.text(value: editedText)
         let updatedExcerpt = BaselineExcerpt(text: client.formatExcerpt(content: editedText))
-        let updatedMetadata = ItemMetadata(
-            itemId: currentItem.itemMetadata.itemId,
-            icon: currentItem.itemMetadata.icon,
-            sourceApp: currentItem.itemMetadata.sourceApp,
-            sourceAppBundleId: currentItem.itemMetadata.sourceAppBundleId,
-            timestampUnix: currentItem.itemMetadata.timestampUnix,
-            tags: currentItem.itemMetadata.tags
-        )
+        let updatedMetadata = currentItem.itemMetadata
         let updatedItem = ClipboardItem(itemMetadata: updatedMetadata, content: updatedContent)
         let updatedPreviewState: SelectedPreviewState = .plain
-        previewPayloadsByItemId[id] = PreviewPayload(item: updatedItem, decoration: nil)
 
         setDisplayedSelection(.selected(SelectedItemState(
             item: updatedItem,
@@ -882,7 +953,7 @@ public final class BrowserViewModel {
 
         // Invalidate stale decoration caches for this item
         resolvedMatchedExcerptsByItemId.removeValue(forKey: id)
-        previewPayloadsByItemId[id] = PreviewPayload(item: updatedItem, decoration: nil)
+        previewCache.insert(PreviewPayload(item: updatedItem, decoration: nil))
 
         let transaction = TextSaveTransaction(
             id: UUID(),
@@ -894,34 +965,32 @@ public final class BrowserViewModel {
         )
         mutationState = .saving(transaction)
 
-        mutationExecution = .running(Task { [weak self] in
-            guard let self else { return }
-            let result = await self.client.updateTextItem(itemId: id, text: editedText)
-            await MainActor.run {
-                self.mutationExecution = .idle
-                switch self.finishTextSave(transactionID: transaction.id, result: result) {
-                case .readyForFollowUp:
-                    let actionContextStillCurrent = transaction.queryGeneration == self.queryGeneration
-                        && transaction.selectionGeneration == self.selectionGeneration
-                        && self.selectedItemId == transaction.itemId
-                    self.refreshCurrentRequestAfterMutation()
-                    switch followUp {
-                    case .showSavedNotification:
-                        self.showSnackbarNotification(.passive(
-                            message: String(localized: "Saved"),
-                            iconSystemName: "checkmark.circle.fill"
-                        ))
-                    case let .performSelectionAction(action):
-                        guard actionContextStillCurrent else { return }
-                        action()
-                    }
-                case .persisted:
-                    self.refreshCurrentRequestAfterMutation()
-                case .failed, .superseded:
-                    return
+        runMutation(id: transaction.id, afterDeleting: deletes) { client in
+            await client.updateTextItem(itemId: id, text: editedText)
+        } complete: { model, result in
+            switch model.finishTextSave(transactionID: transaction.id, result: result) {
+            case .readyForFollowUp:
+                let actionContextStillCurrent = transaction.queryGeneration == model.queryGeneration
+                    && transaction.selectionGeneration == model.selectionGeneration
+                    && model.selectedItemId == transaction.itemId
+                model.refreshCurrentRequestAfterMutation()
+                if case .suspended = model.contentState { return }
+                switch followUp {
+                case .showSavedNotification:
+                    model.showSnackbarNotification(.passive(
+                        message: String(localized: "Saved"),
+                        iconSystemName: "checkmark.circle.fill"
+                    ))
+                case let .performSelectionAction(action):
+                    guard actionContextStillCurrent else { return }
+                    action()
                 }
+            case .persisted:
+                model.refreshCurrentRequestAfterMutation()
+            case .failed, .superseded:
+                return
             }
-        })
+        }
     }
 
     private func finishTextSave(
@@ -952,30 +1021,17 @@ public final class BrowserViewModel {
         case let .failure(error):
             restoreSelectedItemAfterTextSaveFailure(transaction)
 
-            switch editSession {
-            case let .dirty(itemId, draft)
-                where itemId == transaction.itemId && draft != transaction.draft,
-                 let .suspendedDirty(itemId, draft)
-                     where itemId == transaction.itemId && draft != transaction.draft:
-                // Preserve a newer draft instead of replacing it with the
-                // failed transaction's older value.
-                break
-            case .inactive, .focused, .dirty, .suspendedDirty:
-                editSession = selectedItemId == transaction.itemId
-                    ? .dirty(itemId: transaction.itemId, draft: transaction.draft)
-                    : .suspendedDirty(itemId: transaction.itemId, draft: transaction.draft)
-            }
+            // The draft stays in editSession throughout persistence. A discard
+            // or a different draft created while saving takes precedence.
+            reconcileEditSessionWithSelection()
             mutationState = .failed(ActionFailure(message: error.localizedDescription))
             refreshCurrentRequestAfterMutation()
             return .failed
         }
     }
 
-    private var hasSearchInFlight: Bool {
-        searchExecution.isInFlight
-    }
-
     private func refreshCurrentRequestAfterMutation(discardSelectedPayload: Bool = false) {
+        if case .suspended = contentState { return }
         let selectionToReload = discardSelectedPayload
             ? selectionState.itemId.flatMap { itemId in
                 selectionState.origin.map { (itemId, $0) }
@@ -1004,11 +1060,10 @@ public final class BrowserViewModel {
             previewState: currentSelection.previewState
         )
         setDisplayedSelection(.selected(restoredSelection))
-        previewPayloadsByItemId[transaction.itemId] = PreviewPayload(
+        previewCache.insert(PreviewPayload(
             item: transaction.itemSnapshot,
             decoration: currentSelection.previewState.decoration
-        )
-        prefetchCache[transaction.itemId] = transaction.itemSnapshot
+        ))
     }
 
     /// Semantic browser actions (platform-independent).
@@ -1045,7 +1100,10 @@ public final class BrowserViewModel {
     }
 
     private func refreshCurrentRequestIfStale() {
-        guard hasAppliedInitialSearch else { return }
+        switch contentState {
+        case .idle, .suspended: return
+        case .loading, .loaded, .failed: break
+        }
         guard lastLoadedContentRevision != latestKnownContentRevision || displayedContent == nil else { return }
         guard searchExecution.context?.request != contentState.request ||
             searchExecution.context?.targetContentRevision != latestKnownContentRevision
@@ -1061,12 +1119,8 @@ public final class BrowserViewModel {
         matchedExcerptTasks.values.forEach { $0.cancel() }
         matchedExcerptTasks.removeAll()
         pendingMatchedExcerptItemIds.removeAll()
-        pendingFilterSurfaceTask?.cancel()
-        pendingFilterSurfaceTask = nil
-        pendingDeleteTask?.cancel()
-        pendingDeleteTask = nil
-        itemActionTask?.cancel()
-        itemActionTask = nil
+        pendingFilterSurface.cancel()
+        itemAction.cancel()
         queryGeneration += 1
         cancelPreviewSpinner()
     }
@@ -1087,8 +1141,7 @@ public final class BrowserViewModel {
     /// with Up from the first row — unless the list is empty, in which case
     /// the chip takes the keyboard so Return isn't inert.
     private func refreshPendingFilterState(for request: SearchRequest) {
-        pendingFilterSurfaceTask?.cancel()
-        pendingFilterSurfaceTask = nil
+        pendingFilterSurface.cancel()
 
         guard let suggestion = filterCatalog.typedSuggestion(
             searchText: request.text,
@@ -1107,28 +1160,25 @@ public final class BrowserViewModel {
 
         pendingFilterState = .none
         let delay = pendingFilterSurfaceDelay
-        pendingFilterSurfaceTask = Task { [weak self] in
+        pendingFilterSurface.replace { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard let self, self.contentState.request == request else { return }
-                self.pendingFilterState = .suggested(
-                    suggestion,
-                    keyboardTarget: self.restingPendingFilterKeyboardTarget
-                )
-            }
+            guard !Task.isCancelled, let self, self.contentState.request == request else { return }
+            self.pendingFilterState = .suggested(
+                suggestion,
+                keyboardTarget: self.restingPendingFilterKeyboardTarget
+            )
         }
     }
 
-    private func startInitialSearch(initialSearchQuery: String, targetContentRevision: Int) {
-        hasAppliedInitialSearch = true
+    private func startInitialSearch(initialSearchQuery: String) {
         submitSearch(
             request: SearchRequest(text: initialSearchQuery, filter: filterCatalog.descriptor(for: initialFilter).queryFilter),
-            targetContentRevision: targetContentRevision
+            targetContentRevision: latestKnownContentRevision
         )
     }
 
     private func submitSearch(text rawText: String, filter: ItemQueryFilter) {
+        if case .suspended = contentState { return }
         submitSearch(
             request: SearchRequest(text: rawText, filter: filter),
             targetContentRevision: latestKnownContentRevision
@@ -1139,15 +1189,13 @@ public final class BrowserViewModel {
         queryGeneration += 1
         hasUserNavigated = false
         refreshPendingFilterState(for: request)
-        prefetchCache.removeAll()
-        previewPayloadsByItemId.removeAll()
+        previewCache = PreviewCache()
         resolvedMatchedExcerptsByItemId.removeAll()
         searchExecution.cancel()
         matchedExcerptTasks.values.forEach { $0.cancel() }
         matchedExcerptTasks.removeAll()
         pendingMatchedExcerptItemIds.removeAll()
-        prefetchTask?.cancel()
-        prefetchTask = nil
+        cancelPreviewWork()
         cancelPreviewSpinner()
 
         if displayedContent?.response.request != request {
@@ -1251,17 +1299,21 @@ public final class BrowserViewModel {
         case let .success(response):
             applySearchResponse(response, targetContentRevision: context.targetContentRevision)
         case .cancelled:
-            // The execution-token guard passed, so this cancellation came
-            // from outside the view model. Re-run the same request instead of
-            // stranding the reducer in a loading state.
-            guard case let .loading(request, _, _) = contentState else { return }
-            scheduleSearch(
-                context: SearchContext(
+            guard case let .loading(request, previous, _) = contentState else { return }
+            switch context.attempt {
+            case .initial:
+                var retry = context
+                retry.attempt = .retry
+                scheduleSearch(context: retry, debounce: nil)
+            case .retry:
+                // Leave a terminal state with an explicit user retry. Repeated
+                // cancellations must never spin on the main actor.
+                contentState = .failed(
                     request: request,
-                    targetContentRevision: context.targetContentRevision
-                ),
-                debounce: nil
-            )
+                    message: String(localized: "Search was cancelled"),
+                    previous: previous
+                )
+            }
         case let .failure(error):
             guard case let .loading(request, previous, _) = contentState else { return }
             contentState = .failed(
@@ -1277,6 +1329,7 @@ public final class BrowserViewModel {
         guard contentState.request == response.request else { return }
         let response = responseApplyingPendingMutations(response)
         cachePreviewPayload(response.firstPreviewPayload)
+        let previousRevision = lastLoadedContentRevision
         lastLoadedContentRevision = targetContentRevision
 
         let previousOrder = itemIds
@@ -1320,105 +1373,22 @@ public final class BrowserViewModel {
             return
         }
 
-        refreshSelection(
-            itemId: previousSelectedItemId,
-            origin: previousOrigin,
-            response: response,
-            previousSelectedItemState: previousSelectedItemState
-        )
+        // Reuse a displayed item across queries only while the store revision
+        // and row metadata still match. Fresh store data wins after a mutation.
+        if previousRevision == targetContentRevision,
+           let previousSelectedItemState,
+           let index = itemIndexById[previousSelectedItemId],
+           response.items[index].itemMetadata == previousSelectedItemState.item.itemMetadata
+        {
+            if case .image = previousSelectedItemState.item.content {
+                return
+            }
+            if previewCache[previousSelectedItemId] == nil {
+                previewCache.insert(PreviewPayload(item: previousSelectedItemState.item, decoration: nil))
+            }
+        }
+        loadSelectedItem(itemId: previousSelectedItemId, origin: previousOrigin)
         reconcileEditSessionWithSelection()
-    }
-
-    private func refreshSelection(
-        itemId: String,
-        origin: SelectionOrigin,
-        response: BrowserSearchResponse,
-        previousSelectedItemState: SelectedItemState?
-    ) {
-        let request = response.request
-
-        // Once an image preview is already loaded for the selected item, keep that
-        // selection stable across query refreshes. Rebuilding the same image-backed
-        // selection on every keystroke needlessly invalidates the preview subtree and
-        // can make typing feel sticky right when the image is visible.
-        if let currentSelectedItemState = selectedItemState,
-           currentSelectedItemState.item.itemMetadata.itemId == itemId,
-           !requiresPreviewDecoration(for: currentSelectedItemState.item, request: request),
-           case .image = currentSelectedItemState.item.content
-        {
-            return
-        }
-
-        if let firstPreviewPayload = response.firstPreviewPayload,
-           firstPreviewPayload.item.itemMetadata.itemId == itemId
-        {
-            cachePreviewPayload(firstPreviewPayload)
-            setDisplayedSelection(.selected(makeSelectedItemState(
-                for: firstPreviewPayload,
-                origin: origin,
-                request: request,
-                previousDecoration: carriedPreviewDecoration(for: itemId)
-            )))
-            if !previewPayloadSatisfiesDecorationRequirement(firstPreviewPayload, for: request) {
-                loadSelectedItem(itemId: itemId, origin: origin)
-            }
-            return
-        }
-
-        if let cachedPreviewPayload = previewPayloadsByItemId[itemId] {
-            setDisplayedSelection(.selected(makeSelectedItemState(
-                for: cachedPreviewPayload,
-                origin: origin,
-                request: request,
-                previousDecoration: carriedPreviewDecoration(for: itemId)
-            )))
-            if !previewPayloadSatisfiesDecorationRequirement(cachedPreviewPayload, for: request) {
-                loadSelectedItem(itemId: itemId, origin: origin)
-            }
-            return
-        }
-
-        if let previousSelectedItemState,
-           previousSelectedItemState.item.itemMetadata.itemId == itemId
-        {
-            let payload = PreviewPayload(item: previousSelectedItemState.item, decoration: nil)
-            cachePreviewPayload(payload)
-            if requiresPreviewDecoration(for: previousSelectedItemState.item, request: request) {
-                setDisplayedSelection(.selected(makeDecorationLoadingSelectedItemState(
-                    from: previousSelectedItemState,
-                    origin: origin
-                )))
-                loadSelectedItem(itemId: itemId, origin: origin)
-            } else {
-                setDisplayedSelection(.selected(makeSelectedItemState(
-                    for: payload,
-                    origin: origin,
-                    request: request
-                )))
-            }
-            return
-        }
-
-        if let cachedItem = prefetchCache[itemId] {
-            let payload = PreviewPayload(item: cachedItem, decoration: nil)
-            cachePreviewPayload(payload)
-            setDisplayedSelection(.selected(makeSelectedItemState(
-                for: payload,
-                origin: origin,
-                request: request
-            )))
-            if requiresPreviewDecoration(for: cachedItem, request: request) {
-                loadSelectedItem(itemId: itemId, origin: origin)
-            }
-            return
-        }
-
-        setDisplayedSelection(.loading(
-            itemId: itemId,
-            origin: origin,
-            phase: .waitingForSpinner
-        ))
-        loadSelectedItem(itemId: itemId, origin: origin)
     }
 
     private func loadSelectedItem(itemId: String, origin: SelectionOrigin) {
@@ -1427,85 +1397,15 @@ public final class BrowserViewModel {
         defer { os_signpost(.end, log: poi, name: "loadSelectedItem", signpostID: signpostID) }
 
         let request = contentState.request
-        let selectionRequest = beginPreviewRequest(
-            itemId: itemId,
-            searchRequest: request
-        )
+        let selectionRequest = PreviewRequest(itemId: itemId, searchRequest: request)
+        cancelPreviewWork()
+        previewExecution = PreviewExecution(request: selectionRequest)
 
-        if let firstPreviewPayload = contentState.firstPreviewPayload,
-           firstPreviewPayload.item.itemMetadata.itemId == itemId
-        {
-            cachePreviewPayload(firstPreviewPayload)
-            setDisplayedSelection(.selected(makeSelectedItemState(
-                for: firstPreviewPayload,
-                origin: origin,
-                request: request,
-                previousDecoration: carriedPreviewDecoration(for: itemId)
-            )))
-            prefetchAdjacentItems(around: itemId, selectionRequest: selectionRequest)
-            #if ENABLE_LINK_PREVIEWS
-                maybeRefreshLinkMetadata(for: firstPreviewPayload.item, selectionRequest: selectionRequest)
-            #endif
-            cancelPreviewSpinner()
-            guard !previewPayloadSatisfiesDecorationRequirement(firstPreviewPayload, for: request) else {
-                return
-            }
-            schedulePreviewSpinner(for: selectionRequest)
-            loadPreviewDecoration(origin: origin, selectionRequest: selectionRequest)
-            return
+        let firstPayload = contentState.firstPreviewPayload.flatMap {
+            $0.item.itemMetadata.itemId == itemId ? $0 : nil
         }
-
-        if let cachedPreviewPayload = previewPayloadsByItemId[itemId] {
-            setDisplayedSelection(.selected(makeSelectedItemState(
-                for: cachedPreviewPayload,
-                origin: origin,
-                request: request,
-                previousDecoration: carriedPreviewDecoration(for: itemId)
-            )))
-            prefetchAdjacentItems(around: itemId, selectionRequest: selectionRequest)
-            #if ENABLE_LINK_PREVIEWS
-                maybeRefreshLinkMetadata(for: cachedPreviewPayload.item, selectionRequest: selectionRequest)
-            #endif
-            cancelPreviewSpinner()
-            guard !previewPayloadSatisfiesDecorationRequirement(cachedPreviewPayload, for: request) else {
-                return
-            }
-            schedulePreviewSpinner(for: selectionRequest)
-            loadPreviewDecoration(origin: origin, selectionRequest: selectionRequest)
-            return
-        }
-
-        if let currentSelectedItemState = selectedItemState,
-           currentSelectedItemState.item.itemMetadata.itemId == itemId,
-           requiresPreviewDecoration(for: currentSelectedItemState.item, request: request)
-        {
-            setDisplayedSelection(.selected(makeDecorationLoadingSelectedItemState(
-                from: currentSelectedItemState,
-                origin: origin
-            )))
-            schedulePreviewSpinner(for: selectionRequest)
-            loadPreviewDecoration(origin: origin, selectionRequest: selectionRequest)
-            return
-        }
-
-        if let cachedItem = prefetchCache[itemId] {
-            let payload = PreviewPayload(item: cachedItem, decoration: nil)
-            cachePreviewPayload(payload)
-            setDisplayedSelection(.selected(makeSelectedItemState(
-                for: payload,
-                origin: origin,
-                request: request
-            )))
-            prefetchAdjacentItems(around: itemId, selectionRequest: selectionRequest)
-            #if ENABLE_LINK_PREVIEWS
-                maybeRefreshLinkMetadata(for: cachedItem, selectionRequest: selectionRequest)
-            #endif
-            cancelPreviewSpinner()
-            guard requiresPreviewDecoration(for: cachedItem, request: request) else {
-                return
-            }
-            schedulePreviewSpinner(for: selectionRequest)
-            loadPreviewDecoration(origin: origin, selectionRequest: selectionRequest)
+        if let payload = previewCache[itemId] ?? firstPayload {
+            presentPreview(payload, origin: origin, request: selectionRequest)
             return
         }
 
@@ -1516,17 +1416,17 @@ public final class BrowserViewModel {
         ))
         schedulePreviewSpinner(for: selectionRequest)
 
-        previewTask = Task { [weak self] in
+        previewExecution?.load = Task { [weak self] in
             guard let self else { return }
             let item = await self.client.fetchItem(id: selectionRequest.itemId)
             guard !Task.isCancelled,
-                  self.activePreviewRequest == selectionRequest,
+                  self.previewExecution?.request == selectionRequest,
                   self.contentState.request == selectionRequest.searchRequest,
                   case let .loading(loadingItemId, _, decorationLoadPhase) = self.selectionState,
                   loadingItemId == selectionRequest.itemId
             else { return }
 
-            self.previewTask = nil
+            self.previewExecution?.load = nil
 
             guard let fetchedItem = item else {
                 self.cancelPreviewSpinner()
@@ -1534,32 +1434,46 @@ public final class BrowserViewModel {
                 return
             }
             guard let item = self.itemApplyingPendingMutation(fetchedItem) else {
-                self.cancelPreviewSpinner()
+                self.cancelPreviewWork()
+                self.setDisplayedSelection(.none)
                 return
             }
-
-            let payload = PreviewPayload(item: item, decoration: nil)
-            self.cachePreviewPayload(payload)
-            self.setDisplayedSelection(.selected(self.makeSelectedItemState(
-                for: payload,
+            self.presentPreview(
+                PreviewPayload(item: item, decoration: nil),
                 origin: origin,
-                request: selectionRequest.searchRequest,
-                decorationLoadPhase: decorationLoadPhase
-            )))
-            self.prefetchAdjacentItems(
-                around: selectionRequest.itemId,
-                selectionRequest: selectionRequest
+                request: selectionRequest,
+                phase: decorationLoadPhase
             )
-            #if ENABLE_LINK_PREVIEWS
-                self.maybeRefreshLinkMetadata(for: item, selectionRequest: selectionRequest)
-            #endif
+        }
+    }
 
-            guard self.requiresPreviewDecoration(for: item, request: selectionRequest.searchRequest) else {
-                self.cancelPreviewSpinner()
-                return
+    private func presentPreview(
+        _ payload: PreviewPayload,
+        origin: SelectionOrigin,
+        request: PreviewRequest,
+        phase: PreviewLoadPhase = .waitingForSpinner
+    ) {
+        previewCache.insert(payload)
+        let selection = makeSelectedItemState(
+            for: payload,
+            origin: origin,
+            request: request.searchRequest,
+            previousDecoration: carriedPreviewDecoration(for: request.itemId),
+            decorationLoadPhase: phase
+        )
+        setDisplayedSelection(.selected(selection))
+        prefetchAdjacentItems(around: request.itemId, selectionRequest: request)
+        #if ENABLE_LINK_PREVIEWS
+            maybeRefreshLinkMetadata(for: payload.item, selectionRequest: request)
+        #endif
+        switch selection.previewState {
+        case .plain, .highlighted:
+            cancelPreviewSpinner()
+        case .loadingDecoration:
+            if case .waitingForSpinner = phase, previewExecution?.spinner == nil {
+                schedulePreviewSpinner(for: request)
             }
-
-            self.loadPreviewDecoration(origin: origin, selectionRequest: selectionRequest)
+            loadPreviewDecoration(origin: origin, selectionRequest: request)
         }
     }
 
@@ -1567,20 +1481,20 @@ public final class BrowserViewModel {
         origin: SelectionOrigin,
         selectionRequest: PreviewRequest
     ) {
-        previewTask?.cancel()
-        previewTask = Task { [weak self] in
+        previewExecution?.load?.cancel()
+        previewExecution?.load = Task { [weak self] in
             guard let self else { return }
             let payload = await self.client.loadPreviewPayload(
                 itemId: selectionRequest.itemId,
                 query: selectionRequest.searchRequest.text
             )
             guard !Task.isCancelled,
-                  self.activePreviewRequest == selectionRequest,
+                  self.previewExecution?.request == selectionRequest,
                   self.contentState.request == selectionRequest.searchRequest,
                   self.selectedItemId == selectionRequest.itemId
             else { return }
 
-            self.previewTask = nil
+            self.previewExecution?.load = nil
 
             self.cancelPreviewSpinner()
             guard let fetchedPayload = payload else {
@@ -1591,6 +1505,8 @@ public final class BrowserViewModel {
                 return
             }
             guard let payload = self.previewPayloadApplyingPendingMutation(fetchedPayload) else {
+                self.cancelPreviewWork()
+                self.setDisplayedSelection(.none)
                 return
             }
 
@@ -1642,31 +1558,24 @@ public final class BrowserViewModel {
                 break
             }
 
-            metadataTask?.cancel()
-            metadataTask = Task { [weak self] in
-                guard let self else { return }
+            previewExecution?.metadata?.cancel()
+            previewExecution?.metadata = Task { [weak self] in
+                guard let self, !Task.isCancelled, self.shouldGenerateLinkPreviews() else { return }
                 let updatedItem = await self.client.fetchLinkMetadata(
                     url: url,
                     itemId: selectionRequest.itemId
                 )
                 guard !Task.isCancelled,
-                      self.activePreviewRequest == selectionRequest,
+                      self.previewExecution?.request == selectionRequest,
                       self.selectedItemId == selectionRequest.itemId,
                       let updatedItem,
                       let selectedItemState = self.selectedItemState
                 else { return }
 
-                self.metadataTask = nil
+                self.previewExecution?.metadata = nil
 
-                let currentTags = self.selectedItem?.itemMetadata.tags ?? updatedItem.itemMetadata.tags
-                let mergedPreviewMetadata = ItemMetadata(
-                    itemId: updatedItem.itemMetadata.itemId,
-                    icon: updatedItem.itemMetadata.icon,
-                    sourceApp: updatedItem.itemMetadata.sourceApp,
-                    sourceAppBundleId: updatedItem.itemMetadata.sourceAppBundleId,
-                    timestampUnix: updatedItem.itemMetadata.timestampUnix,
-                    tags: currentTags
-                )
+                var mergedPreviewMetadata = updatedItem.itemMetadata
+                mergedPreviewMetadata.tags = selectedItemState.item.itemMetadata.tags
                 let mergedPreviewItem = ClipboardItem(
                     itemMetadata: mergedPreviewMetadata,
                     content: updatedItem.content
@@ -1696,28 +1605,9 @@ public final class BrowserViewModel {
 
     private let prefetchRadius = 5
 
-    private func beginPreviewRequest(
-        itemId: String,
-        searchRequest: SearchRequest
-    ) -> PreviewRequest {
-        cancelPreviewWork()
-        let request = PreviewRequest(itemId: itemId, searchRequest: searchRequest)
-        activePreviewRequest = request
-        return request
-    }
-
     private func cancelPreviewWork() {
-        previewTask?.cancel()
-        previewTask = nil
-        prefetchTask?.cancel()
-        prefetchTask = nil
-        previewSpinnerTask?.cancel()
-        previewSpinnerTask = nil
-        #if ENABLE_LINK_PREVIEWS
-            metadataTask?.cancel()
-            metadataTask = nil
-        #endif
-        activePreviewRequest = nil
+        previewExecution?.cancel()
+        previewExecution = nil
     }
 
     private func prefetchAdjacentItems(
@@ -1728,24 +1618,24 @@ public final class BrowserViewModel {
         let start = max(0, currentIndex - prefetchRadius)
         let end = min(itemIds.count - 1, currentIndex + prefetchRadius)
         guard start <= end else { return }
-        let idsToPrefetch = (start ... end).map { itemIds[$0] }.filter { prefetchCache[$0] == nil }
+        let idsToPrefetch = (start ... end).map { itemIds[$0] }.filter { $0 != itemId && previewCache[$0] == nil }
         guard !idsToPrefetch.isEmpty else { return }
 
-        prefetchTask?.cancel()
-        prefetchTask = Task { [weak self] in
+        previewExecution?.prefetch?.cancel()
+        previewExecution?.prefetch = Task { [weak self] in
             guard let self else { return }
             for itemId in idsToPrefetch {
                 guard !Task.isCancelled else { return }
                 guard let fetchedItem = await self.client.fetchItem(id: itemId) else { continue }
                 guard !Task.isCancelled,
-                      self.activePreviewRequest == selectionRequest
+                      self.previewExecution?.request == selectionRequest
                 else { return }
                 guard let item = self.itemApplyingPendingMutation(fetchedItem) else { continue }
-                if self.indexOfItem(itemId) != nil {
-                    self.prefetchCache[itemId] = item
+                if self.indexOfItem(itemId) != nil, self.previewCache[itemId] == nil {
+                    self.previewCache.insert(PreviewPayload(item: item, decoration: nil))
                 }
             }
-            self.prefetchTask = nil
+            self.previewExecution?.prefetch = nil
         }
     }
 
@@ -1765,97 +1655,40 @@ public final class BrowserViewModel {
     }
 
     private func cancelPreviewSpinner() {
-        previewSpinnerTask?.cancel()
-        previewSpinnerTask = nil
+        previewExecution?.spinner?.cancel()
+        previewExecution?.spinner = nil
+        setPreviewLoadPhase(.waitingForSpinner)
+    }
 
+    private func setPreviewLoadPhase(_ phase: PreviewLoadPhase) {
         switch selectionState {
         case .none, .failed:
             return
-        case let .loading(itemId, origin, phase):
-            switch phase {
-            case .waitingForSpinner:
-                return
-            case .showingSpinner:
-                setDisplayedSelection(.loading(
-                    itemId: itemId,
-                    origin: origin,
-                    phase: .waitingForSpinner
-                ))
-            }
-        case let .selected(selectedItemState):
-            switch selectedItemState.previewState {
-            case .plain, .highlighted:
-                return
-            case let .loadingDecoration(previous, phase):
-                switch phase {
-                case .waitingForSpinner:
-                    return
-                case .showingSpinner:
-                    setDisplayedSelection(.selected(SelectedItemState(
-                        item: selectedItemState.item,
-                        origin: selectedItemState.origin,
-                        previewState: .loadingDecoration(
-                            previous: previous,
-                            phase: .waitingForSpinner
-                        )
-                    )))
-                }
-            }
+        case let .loading(itemId, origin, current):
+            guard current != phase else { return }
+            setDisplayedSelection(.loading(itemId: itemId, origin: origin, phase: phase))
+        case let .selected(selection):
+            guard case let .loadingDecoration(previous, current) = selection.previewState,
+                  current != phase else { return }
+            setDisplayedSelection(.selected(SelectedItemState(
+                item: selection.item,
+                origin: selection.origin,
+                previewState: .loadingDecoration(previous: previous, phase: phase)
+            )))
         }
     }
 
-    private func schedulePreviewSpinner(
-        for selectionRequest: PreviewRequest
-    ) {
+    private func schedulePreviewSpinner(for request: PreviewRequest) {
         cancelPreviewSpinner()
-        previewSpinnerTask = Task { [weak self] in
+        previewExecution?.spinner = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
-            guard !Task.isCancelled else { return }
-            guard let self,
-                  self.activePreviewRequest == selectionRequest,
-                  self.contentState.request == selectionRequest.searchRequest
+            guard !Task.isCancelled, let self,
+                  self.previewExecution?.request == request,
+                  self.contentState.request == request.searchRequest,
+                  self.selectedItemId == request.itemId
             else { return }
-
-            self.previewSpinnerTask = nil
-
-            switch self.selectionState {
-            case .none, .failed:
-                return
-            case let .loading(itemId, origin, phase):
-                guard itemId == selectionRequest.itemId else { return }
-                switch phase {
-                case .waitingForSpinner:
-                    self.setDisplayedSelection(.loading(
-                        itemId: itemId,
-                        origin: origin,
-                        phase: .showingSpinner
-                    ))
-                case .showingSpinner:
-                    return
-                }
-            case let .selected(selectedItemState):
-                guard selectedItemState.item.itemMetadata.itemId == selectionRequest.itemId else {
-                    return
-                }
-                switch selectedItemState.previewState {
-                case .plain, .highlighted:
-                    return
-                case let .loadingDecoration(previous, phase):
-                    switch phase {
-                    case .waitingForSpinner:
-                        self.setDisplayedSelection(.selected(SelectedItemState(
-                            item: selectedItemState.item,
-                            origin: selectedItemState.origin,
-                            previewState: .loadingDecoration(
-                                previous: previous,
-                                phase: .showingSpinner
-                            )
-                        )))
-                    case .showingSpinner:
-                        return
-                    }
-                }
-            }
+            self.previewExecution?.spinner = nil
+            self.setPreviewLoadPhase(.showingSpinner)
         }
     }
 
@@ -1864,27 +1697,16 @@ public final class BrowserViewModel {
         for itemId in deletedItemIds {
             discardEdit(for: itemId)
             resolvedMatchedExcerptsByItemId.removeValue(forKey: itemId)
-            previewPayloadsByItemId.removeValue(forKey: itemId)
-            prefetchCache.removeValue(forKey: itemId)
+            previewCache.remove(itemId)
         }
 
         guard let response = currentResponse else { return }
-        let filteredItems = response.items.filter { !deletedItemIds.contains($0.itemMetadata.itemId) }
-        let matchedItemCount = response.items.count - filteredItems.count
         let deletedSelectedItem = selectedItemId.map(deletedItemIds.contains) ?? false
+        if deletedSelectedItem { cancelPreviewWork() }
         let nextSelection = deletedSelectedItem
             ? nextSelectionAfterDelete(deleting: deletedItemIds)
             : nil
-        let filteredFirstPreviewPayload: PreviewPayload? =
-            if let payload = response.firstPreviewPayload,
-            deletedItemIds.contains(payload.item.itemMetadata.itemId) { nil }
-            else { response.firstPreviewPayload }
-        updateDisplayedResponse(BrowserSearchResponse(
-            request: response.request,
-            items: filteredItems,
-            firstPreviewPayload: filteredFirstPreviewPayload,
-            totalCount: max(0, response.totalCount - matchedItemCount)
-        ))
+        updateDisplayedResponse(responseHidingDeletedItems(response, deletedItemIds: itemIds))
 
         if let nextSelection {
             setDisplayedSelection(.loading(
@@ -1901,40 +1723,29 @@ public final class BrowserViewModel {
 
     private func commitPendingDelete() {
         guard case let .deleting(.pending(transaction)) = mutationState else { return }
-        pendingDeleteTask = nil
         mutationState = .deleting(.committing(transaction))
-        // The undo window is over; the Undo button must not outlive it.
         dismissSnackbarNotification()
 
-        mutationExecution = .running(Task { [weak self] in
-            guard let self else { return }
-            var lastError: ClipboardError?
-            var failedCount = 0
-            for itemId in transaction.deletedItemIds {
-                let result = await self.client.delete(itemId: itemId)
-                if case let .failure(error) = result {
-                    lastError = error
-                    failedCount += 1
-                }
+        runMutation(id: transaction.id) { client in
+            await Self.persistDeletes(transaction.deletedItemIds, client: client)
+        } complete: { model, failure in
+            model.mutationState = failure.map(MutationState.failed) ?? .idle
+            model.refreshCurrentRequestAfterMutation(discardSelectedPayload: failure != nil)
+        }
+    }
+
+    private static func persistDeletes(_ ids: [String], client: BrowserStoreClient) async -> ActionFailure? {
+        var failures: [ClipboardError] = []
+        for itemId in ids {
+            if case let .failure(error) = await client.delete(itemId: itemId) {
+                failures.append(error)
             }
-            let totalCount = transaction.deletedItemIds.count
-            await MainActor.run {
-                self.mutationExecution = .idle
-                guard case .deleting(.committing) = self.mutationState else { return }
-                self.mutationState = lastError.map { error in
-                    // A partial failure must not read as a total one: the
-                    // rows that did delete are gone, the rest come back on
-                    // the refresh below, and the message says how many.
-                    let message = failedCount < totalCount
-                        ? String(localized: "Couldn’t delete \(failedCount) of \(totalCount) items")
-                        : error.localizedDescription
-                    return .failed(ActionFailure(message: message))
-                } ?? .idle
-                self.refreshCurrentRequestAfterMutation(
-                    discardSelectedPayload: lastError != nil
-                )
-            }
-        })
+        }
+        guard let error = failures.last else { return nil }
+        let message = failures.count < ids.count
+            ? String(localized: "Couldn’t delete \(failures.count) of \(ids.count) items")
+            : error.localizedDescription
+        return ActionFailure(message: message)
     }
 
     private func showDeleteUndoNotification(count: Int) {
@@ -1951,14 +1762,6 @@ public final class BrowserViewModel {
                 }
             )
         )
-    }
-
-    private func restoreClearFailure(transactionID: UUID, error: ClipboardError) {
-        guard case let .clearing(transaction) = mutationState,
-              transaction.id == transactionID
-        else { return }
-        mutationState = .failed(ActionFailure(message: error.localizedDescription))
-        refreshCurrentRequestAfterMutation(discardSelectedPayload: true)
     }
 
     private func nextSelectionAfterDelete(deleting deletedItemIds: Set<String>) -> String? {
@@ -1990,7 +1793,13 @@ public final class BrowserViewModel {
         displayedContent?.response
     }
 
-    private func responseApplyingPendingMutations(_ response: BrowserSearchResponse) -> BrowserSearchResponse {
+    private func responseApplyingPendingMutations(_ original: BrowserSearchResponse) -> BrowserSearchResponse {
+        let response: BrowserSearchResponse
+        if case let .running(_, deletes, _) = mutationExecution, !deletes.isEmpty {
+            response = responseHidingDeletedItems(original, deletedItemIds: deletes)
+        } else {
+            response = original
+        }
         switch mutationState {
         case let .saving(transaction):
             return responseApplyingTextSave(response, transaction: transaction)
@@ -2061,8 +1870,17 @@ public final class BrowserViewModel {
         return PreviewPayload(item: item, decoration: decoration)
     }
 
-    private func itemApplyingPendingMutation(_ item: ClipboardItem) -> ClipboardItem? {
+    private func itemApplyingPendingMutation(_ fetched: ClipboardItem) -> ClipboardItem? {
+        var item = fetched
         let itemId = item.itemMetadata.itemId
+        if case let .running(_, deletes, _) = mutationExecution, deletes.contains(itemId) {
+            return nil
+        }
+        // A preview read can predate a tag write and finish after it commits.
+        // The row already includes the latest tags for this query.
+        if let index = itemIndexById[itemId] {
+            item.itemMetadata.tags = displayRows[index].metadata.tags
+        }
         switch mutationState {
         case let .saving(transaction) where transaction.itemId == itemId:
             return ClipboardItem(
@@ -2126,15 +1944,8 @@ public final class BrowserViewModel {
     }
 
     private func mutateItemTags(itemIds: [String], tag: ItemTag, shouldInclude: Bool) {
-        switch mutationState {
-        case .idle, .failed:
-            break
-        case .saving, .deleting, .tagging, .clearing:
-            return
-        }
-        guard !itemIds.isEmpty else { return }
+        guard !itemIds.isEmpty, case let .ready(deletes) = admitMutation() else { return }
 
-        cancelPreviewWork()
         let transaction = TagMutationTransaction(
             itemIds: itemIds,
             tag: tag,
@@ -2146,52 +1957,32 @@ public final class BrowserViewModel {
         // mutation settles that protection is gone — so such a race requires an
         // authoritative re-query on completion. With no search in flight there
         // is nothing to fence, and the rows can stand as optimistically updated.
-        let requiresAuthoritativeRefresh = hasSearchInFlight
+        let priorSearch = searchExecution.context
         mutationState = .tagging(transaction)
         applyOptimisticTagMutation(itemIds: Set(itemIds), tag: tag, shouldInclude: shouldInclude)
 
-        mutationExecution = .running(Task { [weak self] in
-            guard let self else { return }
-            var result: Result<Void, ClipboardError> = .success(())
+        runMutation(id: transaction.id, afterDeleting: deletes) { client -> Result<Void, ClipboardError> in
             for itemId in itemIds {
-                let itemResult: Result<Void, ClipboardError> = shouldInclude
-                    ? await self.client.addTag(itemId: itemId, tag: tag)
-                    : await self.client.removeTag(itemId: itemId, tag: tag)
-                // The first failure decides the transaction: the remaining
-                // writes are abandoned and the whole batch reports failure, so
-                // the optimistic update is reconciled against the store rather
-                // than leaving a partially-applied selection on screen.
-                if case .failure = itemResult {
-                    result = itemResult
-                    break
-                }
+                let result = shouldInclude
+                    ? await client.addTag(itemId: itemId, tag: tag)
+                    : await client.removeTag(itemId: itemId, tag: tag)
+                if case .failure = result { return result }
             }
-
-            await MainActor.run {
-                self.mutationExecution = .idle
-                guard case let .tagging(current) = self.mutationState,
-                      current.id == transaction.id
-                else { return }
-                switch result {
-                case .success:
-                    self.mutationState = .idle
-                    if requiresAuthoritativeRefresh || self.hasSearchInFlight {
-                        self.refreshCurrentRequestAfterMutation()
-                    } else {
-                        // Nothing can overwrite the optimistic update, and it
-                        // already matches what the store holds. Re-querying
-                        // would rebuild identical rows at the cost of the
-                        // feed's caches and the user's scroll position.
-                        self.rebuildDisplayedRows()
-                    }
-                case let .failure(error):
-                    // The optimistic update is now a lie. Reload from the store
-                    // so the rows reflect what was actually written.
-                    self.mutationState = .failed(ActionFailure(message: error.localizedDescription))
-                    self.refreshCurrentRequestAfterMutation(discardSelectedPayload: true)
+            return .success(())
+        } complete: { model, result in
+            switch result {
+            case .success:
+                model.mutationState = .idle
+                if deletes.isEmpty, priorSearch == nil, case .idle = model.searchExecution {
+                    model.rebuildDisplayedRows()
+                } else {
+                    model.refreshCurrentRequestAfterMutation()
                 }
+            case let .failure(error):
+                model.mutationState = .failed(ActionFailure(message: error.localizedDescription))
+                model.refreshCurrentRequestAfterMutation(discardSelectedPayload: true)
             }
-        })
+        }
     }
 
     private func applyOptimisticTagMutation(itemIds: Set<String>, tag: ItemTag, shouldInclude: Bool) {
@@ -2204,38 +1995,35 @@ public final class BrowserViewModel {
         )
         updateDisplayedResponse(updatedResponse)
 
-        if let selectedItemState {
-            let itemId = selectedItemState.item.itemMetadata.itemId
-            let updatedMetadata = itemIds.contains(itemId)
-                ? applyingTagMutation(to: selectedItemState.item.itemMetadata, tag: tag, shouldInclude: shouldInclude)
-                : selectedItemState.item.itemMetadata
-
-            if case let .tagged(activeTag) = response.request.filter,
-               activeTag == tag,
-               !updatedMetadata.tags.contains(tag)
-            {
-                setDisplayedSelection(.none)
-                if let firstItemId = updatedResponse.items.first?.itemMetadata.itemId {
-                    select(itemId: firstItemId, origin: .automatic)
-                }
-            } else if itemIds.contains(itemId) {
-                let updatedItem = ClipboardItem(itemMetadata: updatedMetadata, content: selectedItemState.item.content)
-                previewPayloadsByItemId[itemId] = PreviewPayload(
-                    item: updatedItem,
-                    decoration: cachedPreviewPayloadDecoration(for: selectedItemState)
-                )
-                setDisplayedSelection(.selected(SelectedItemState(
-                    item: updatedItem,
-                    origin: selectedItemState.origin,
-                    previewState: selectedItemState.previewState
-                )))
+        for itemId in itemIds {
+            guard itemIndexById[itemId] != nil else {
+                previewCache.remove(itemId)
+                resolvedMatchedExcerptsByItemId.removeValue(forKey: itemId)
+                continue
             }
+            guard let cached = previewCache[itemId] else { continue }
+            let updated = applyingTagMutation(to: cached.item.itemMetadata, tag: tag, shouldInclude: shouldInclude)
+            previewCache.insert(PreviewPayload(
+                item: ClipboardItem(itemMetadata: updated, content: cached.item.content),
+                decoration: cached.decoration
+            ))
         }
 
-        for itemId in itemIds {
-            guard let cachedItem = prefetchCache[itemId] else { continue }
-            let updatedMetadata = applyingTagMutation(to: cachedItem.itemMetadata, tag: tag, shouldInclude: shouldInclude)
-            prefetchCache[itemId] = ClipboardItem(itemMetadata: updatedMetadata, content: cachedItem.content)
+        guard let selectedItemId, itemIds.contains(selectedItemId) else { return }
+        if itemIndexById[selectedItemId] == nil {
+            cancelPreviewWork()
+            setDisplayedSelection(.none)
+            if let firstItemId = updatedResponse.items.first?.itemMetadata.itemId {
+                select(itemId: firstItemId, origin: .automatic)
+            }
+        } else if let selectedItemState {
+            let item = selectedItemState.item
+            let metadata = applyingTagMutation(to: item.itemMetadata, tag: tag, shouldInclude: shouldInclude)
+            setDisplayedSelection(.selected(SelectedItemState(
+                item: ClipboardItem(itemMetadata: metadata, content: item.content),
+                origin: selectedItemState.origin,
+                previewState: selectedItemState.previewState
+            )))
         }
         reconcileEditSessionWithSelection()
     }
@@ -2256,9 +2044,6 @@ public final class BrowserViewModel {
                activeTag == tag,
                !updatedMetadata.tags.contains(tag)
             {
-                resolvedMatchedExcerptsByItemId.removeValue(forKey: itemMatch.itemMetadata.itemId)
-                previewPayloadsByItemId.removeValue(forKey: itemMatch.itemMetadata.itemId)
-                prefetchCache.removeValue(forKey: itemMatch.itemMetadata.itemId)
                 return nil
             }
 
@@ -2280,16 +2065,14 @@ public final class BrowserViewModel {
                 return nil
             }
             let updatedItem = ClipboardItem(itemMetadata: updatedMetadata, content: payload.item.content)
-            let updatedPayload = PreviewPayload(item: updatedItem, decoration: payload.decoration)
-            previewPayloadsByItemId[itemId] = updatedPayload
-            return updatedPayload
+            return PreviewPayload(item: updatedItem, decoration: payload.decoration)
         }
 
         return BrowserSearchResponse(
             request: response.request,
             items: updatedItems,
             firstPreviewPayload: updatedFirstPreviewPayload,
-            totalCount: updatedItems.count
+            totalCount: max(0, response.totalCount - (response.items.count - updatedItems.count))
         )
     }
 
@@ -2305,14 +2088,9 @@ public final class BrowserViewModel {
             updatedTags = metadata.tags.filter { $0 != tag }
         }
 
-        return ItemMetadata(
-            itemId: metadata.itemId,
-            icon: metadata.icon,
-            sourceApp: metadata.sourceApp,
-            sourceAppBundleId: metadata.sourceAppBundleId,
-            timestampUnix: metadata.timestampUnix,
-            tags: updatedTags
-        )
+        var updated = metadata
+        updated.tags = updatedTags
+        return updated
     }
 
     private func deferredMatchedExcerptRequest(for itemId: String) -> MatchedExcerptRequest? {
@@ -2440,9 +2218,7 @@ public final class BrowserViewModel {
 
     private func cachePreviewPayload(_ payload: PreviewPayload?) {
         guard let payload else { return }
-        let itemId = payload.item.itemMetadata.itemId
-        previewPayloadsByItemId[itemId] = payload
-        prefetchCache[itemId] = payload.item
+        previewCache.insert(payload)
     }
 
     private func cachedPreviewPayloadDecoration(for selectedItemState: SelectedItemState) -> PreviewDecoration? {
@@ -2467,7 +2243,7 @@ public final class BrowserViewModel {
     }
 
     private func syncPreviewPayloadCacheToDisplayedState() {
-        previewPayloadsByItemId.removeAll()
+        previewCache = PreviewCache()
 
         if let firstPreviewPayload = contentState.firstPreviewPayload {
             cachePreviewPayload(firstPreviewPayload)
@@ -2491,6 +2267,8 @@ public final class BrowserViewModel {
         itemId: String,
         handler: @escaping (String, ClipboardContent) -> Void
     ) {
+        if case .suspended = contentState { return }
+        itemAction.cancel()
         if let selectedItem, selectedItem.itemMetadata.itemId == itemId {
             performSelectedItemAction(selectedItem, handler: handler)
             return
@@ -2503,19 +2281,15 @@ public final class BrowserViewModel {
             break
         }
 
-        if let cachedItem = prefetchCache[itemId] {
+        if let cachedItem = previewCache[itemId]?.item {
             performSelectedItemAction(cachedItem, handler: handler)
             return
         }
 
-        itemActionTask?.cancel()
-        itemActionTask = Task { [weak self] in
-            guard let self else { return }
-            defer { self.itemActionTask = nil }
-            guard let item = await self.client.fetchItem(id: itemId) else { return }
-            // Suspension or a newer action cancelled this fetch while it was
-            // in flight; a late pasteboard write is exactly what it forbids.
-            guard !Task.isCancelled else { return }
+        itemAction.replace { [weak self] in
+            guard let self, let fetched = await self.client.fetchItem(id: itemId),
+                  !Task.isCancelled, let item = self.itemApplyingPendingMutation(fetched)
+            else { return }
             // Re-check edit ownership after the fetch. A draft may have
             // started while this item was loading, and that draft must
             // not be discarded by a late callback.
@@ -2561,7 +2335,7 @@ public final class BrowserViewModel {
                 item: updatedFirstItem,
                 decoration: nil
             )
-            previewPayloadsByItemId[itemId] = updatedPayload
+            previewCache.insert(updatedPayload)
             return updatedPayload
         }()
         updateDisplayedResponse(BrowserSearchResponse(
@@ -2576,6 +2350,8 @@ public final class BrowserViewModel {
         switch contentState {
         case .idle:
             break
+        case let .suspended(request, previous):
+            contentState = .suspended(request: request, previous: previous.map(transform))
         case let .loaded(content):
             contentState = .loaded(transform(content))
         case let .loading(request, previous, phase):

@@ -99,7 +99,7 @@ pub(super) fn choose_best_alignment(
     candidate_lists: &[Vec<WordMatch>],
     defaults: &[WordMatch],
 ) -> Vec<WordMatch> {
-    let total_query_weight: u16 = defaults.iter().map(|m| m.query_weight).sum();
+    let total_query_weight = total_query_weight(defaults);
     let mut current = defaults.to_vec();
     let mut best = defaults.to_vec();
     let mut best_score = score_alignment(&best, total_query_weight);
@@ -137,7 +137,7 @@ fn choose_best_alignment_recursive_indexed(
     qi: usize,
     candidate_lists: &[Vec<IndexedCandidate>],
     defaults: &[WordMatch],
-    total_query_weight: u16,
+    total_query_weight: u64,
     used_positions_mask: u64,
     current: &mut [WordMatch],
     best: &mut Vec<WordMatch>,
@@ -186,7 +186,7 @@ fn choose_best_alignment_recursive_fallback(
     qi: usize,
     candidate_lists: &[Vec<WordMatch>],
     defaults: &[WordMatch],
-    total_query_weight: u16,
+    total_query_weight: u64,
     used_positions: &mut HashSet<usize>,
     current: &mut [WordMatch],
     best: &mut Vec<WordMatch>,
@@ -261,12 +261,12 @@ fn candidate_quality_key(m: &WordMatch) -> (u8, u8, u16, u8, std::cmp::Reverse<u
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct AlignmentScore {
     quality_tier: QualityTier,
-    words_matched_weight: u16,
+    words_matched_weight: u64,
     matched_query_mask: u64,
     quality_detail: QualityDetail,
 }
 
-fn score_alignment(word_matches: &[WordMatch], total_query_weight: u16) -> AlignmentScore {
+fn score_alignment(word_matches: &[WordMatch], total_query_weight: u64) -> AlignmentScore {
     let signals = compute_alignment_quality_signals(word_matches, total_query_weight);
     let quality_detail = signals.quality_detail();
 

@@ -181,6 +181,8 @@ pub enum IndexerError {
     Directory(#[from] tantivy::directory::error::OpenDirectoryError),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("indexer suspended")]
+    Suspended,
     /// The caller's cancellation token fired mid-search. Distinct from a real
     /// failure so callers can surface it as `ClipKittyError::Cancelled` without
     /// having to re-inspect the token.
@@ -781,12 +783,21 @@ fn run_phase_two_head(
     })
 }
 
-/// Tantivy-based indexer with trigram tokenization
+enum IndexerLifecycle {
+    Open {
+        index: Index,
+        reader: IndexReader,
+        write_lock: Mutex<()>,
+    },
+    Suspended,
+}
+
+/// Tantivy-based indexer with trigram tokenization.
 pub struct Indexer {
-    index: Index,
-    writer: Mutex<Option<IndexWriter>>,
+    lifecycle: RwLock<IndexerLifecycle>,
     writer_memory_budget: usize,
-    reader: RwLock<IndexReader>,
+    #[cfg(test)]
+    fixture_documents: Mutex<Vec<(String, String, i64)>>,
     item_id_field: Field,
     content_field: Field,
     content_words_field: Field,
@@ -795,6 +806,54 @@ pub struct Indexer {
     chunk_index_field: Field,
     chunk_start_field: Field,
     chunk_end_field: Field,
+}
+
+/// A single transaction's writes. Only the indexer can commit or discard them.
+pub struct IndexBatch<'a> {
+    indexer: &'a Indexer,
+    writer: &'a IndexWriter,
+    collect_after_commit: bool,
+}
+
+impl IndexBatch<'_> {
+    pub fn add_document(&mut self, id: &str, content: &str, timestamp: i64) -> IndexerResult<()> {
+        self.delete_document(id)?;
+        let parent_len = content.len();
+        if parent_len > CHUNK_PARENT_THRESHOLD_BYTES {
+            for chunk in chunk_slices(content) {
+                self.indexer.add_search_unit_document(
+                    self.writer,
+                    id,
+                    &content[chunk.start..chunk.end],
+                    timestamp,
+                    parent_len,
+                    Some(chunk),
+                )?;
+            }
+        } else {
+            self.indexer.add_search_unit_document(
+                self.writer,
+                id,
+                content,
+                timestamp,
+                parent_len,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_document(&mut self, id: &str) -> IndexerResult<()> {
+        let term = Term::from_field_text(self.indexer.item_id_field, id);
+        self.writer.delete_term(term);
+        Ok(())
+    }
+
+    pub fn delete_all_documents(&mut self) -> IndexerResult<()> {
+        self.writer.delete_all_documents()?;
+        self.collect_after_commit = true;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -820,10 +879,13 @@ impl Indexer {
             return Ok(IndexInspection::RebuildRequired);
         }
 
-        let reader = index
+        let Ok(reader) = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
-            .try_into()?;
+            .try_into()
+        else {
+            return Ok(IndexInspection::RebuildRequired);
+        };
 
         Ok(IndexInspection::Ready {
             doc_count: reader.searcher().num_docs(),
@@ -885,60 +947,99 @@ impl Indexer {
             chunk_index_field: schema.get_field("chunk_index").unwrap(),
             chunk_start_field: schema.get_field("chunk_start").unwrap(),
             chunk_end_field: schema.get_field("chunk_end").unwrap(),
-            index,
-            writer: Mutex::new(None),
+            lifecycle: RwLock::new(IndexerLifecycle::Open {
+                index,
+                reader,
+                write_lock: Mutex::new(()),
+            }),
             writer_memory_budget,
-            reader: RwLock::new(reader),
+            #[cfg(test)]
+            fixture_documents: Mutex::new(Vec::new()),
         }
     }
 
-    fn with_writer<T>(
+    fn searcher(&self) -> IndexerResult<tantivy::Searcher> {
+        match &*self.lifecycle.read() {
+            IndexerLifecycle::Open { index, reader, .. } => {
+                // Another store handle can acknowledge work on this directory.
+                // Refresh on demand so there is no file watcher after suspension.
+                let searcher = reader.searcher();
+                let current = index.searchable_segment_metas()?;
+                let cached = searcher
+                    .segment_readers()
+                    .iter()
+                    .map(|s| (s.segment_id(), s.num_docs()));
+                if cached.eq(current.iter().map(|s| (s.id(), s.num_docs()))) {
+                    Ok(searcher)
+                } else {
+                    reader.reload()?;
+                    Ok(reader.searcher())
+                }
+            }
+            IndexerLifecycle::Suspended => Err(IndexerError::Suspended),
+        }
+    }
+
+    /// Never leave staged writes behind for a later operation to publish.
+    /// A caller may return its own database errors while assembling the batch.
+    pub fn write_batch<T, E: From<IndexerError>>(
         &self,
-        operation: impl FnOnce(&mut IndexWriter) -> IndexerResult<T>,
-    ) -> IndexerResult<T> {
-        let mut writer_slot = self.writer.lock();
-        if writer_slot.is_none() {
-            // `wait_merging_threads` stops at the first failed worker. A single
-            // worker makes that fail-fast join exhaustive instead of detaching
-            // sibling workers that may still be writing index files.
-            *writer_slot = Some(
-                self.index
-                    .writer_with_num_threads(1, self.writer_memory_budget)?,
-            );
+        operation: impl FnOnce(&mut IndexBatch<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let lifecycle = self.lifecycle.read();
+        let IndexerLifecycle::Open {
+            index,
+            reader,
+            write_lock,
+        } = &*lifecycle
+        else {
+            return Err(IndexerError::Suspended.into());
+        };
+        let _write = write_lock.lock();
+        // Tantivy's wait_merging_threads stops at the first failed worker.
+        // Use one worker so even a failed join cannot leave siblings running.
+        let mut writer = index
+            .writer_with_num_threads(1, self.writer_memory_budget)
+            .map_err(IndexerError::from)?;
+        let mut batch = IndexBatch {
+            indexer: self,
+            writer: &writer,
+            collect_after_commit: false,
+        };
+        let value = match operation(&mut batch) {
+            Ok(value) => value,
+            Err(error) => {
+                // Preserve the operation's error even if cleanup also fails.
+                // Consuming this writer prevents any later commit of its data.
+                let _ = writer.rollback();
+                let _ = writer.wait_merging_threads();
+                return Err(error);
+            }
+        };
+        let collect = batch.collect_after_commit;
+        let commit = writer.commit().and_then(|_| {
+            if collect {
+                // Release the reader's old segments before collecting files
+                // containing plaintext from a cleared history.
+                reader.reload()?;
+                writer.garbage_collect_files().wait()?;
+            }
+            Ok(())
+        });
+        // Always release the directory lock and join workers on commit failure.
+        let close = writer.wait_merging_threads();
+        commit.map_err(IndexerError::from)?;
+        close.map_err(IndexerError::from)?;
+        if !collect {
+            reader.reload().map_err(IndexerError::from)?;
         }
-        operation(writer_slot.as_mut().expect("writer initialized above"))
+        Ok(value)
     }
 
-    fn close_writer(&self) -> IndexerResult<()> {
-        // Scope the writer lock so it is released before the reader reload.
-        // Searches hold the reader read-lock across all of phase-one recall;
-        // reloading under the writer mutex let one slow search block every
-        // subsequent write behind a lock it has no reason to hold.
-        {
-            // Keep the slot locked until the old writer has released its
-            // directory lock and all merge work. Otherwise a concurrent
-            // mutation can observe `None` and try to open a replacement writer
-            // while this one is closing.
-            let mut writer_slot = self.writer.lock();
-            let writer = writer_slot.take();
-            let Some(mut writer) = writer else {
-                return Ok(());
-            };
-
-            let commit_result = writer.commit();
-            // Drain even when commit failed. Returning early would drop the
-            // only handle capable of joining merge work scheduled by an earlier
-            // commit.
-            let close_result = writer.wait_merging_threads();
-
-            commit_result?;
-            close_result?;
-        }
-
-        // The commit is already durable at this point; the reload only
-        // republishes it to readers, so doing it outside the writer lock does
-        // not weaken the commit's guarantees.
-        self.reader.write().reload()?;
+    /// Store admission drains searches first. Taking the exclusive guard also
+    /// joins any writer before releasing the index and its memory mappings.
+    pub fn prepare_for_suspend(&self) -> IndexerResult<()> {
+        *self.lifecycle.write() = IndexerLifecycle::Suspended;
         Ok(())
     }
 
@@ -983,18 +1084,21 @@ impl Indexer {
         builder.build()
     }
 
-    /// Register the custom analyzers with the index. Both fold diacritics so
-    /// index terms agree with query-side `fold_str` (LowerCaser stays first:
-    /// `fold_char` on pre-lowercased text only strips marks).
     /// NgramTokenizer assigns position=0 to all tokens, breaking PhraseQuery;
     /// IncrementPositionFilter fixes this by assigning incrementing positions.
-    fn register_tokenizers(index: &Index) {
-        let trigram = TextAnalyzer::builder(NgramTokenizer::new(3, 3, false).unwrap())
+    fn trigram_analyzer() -> TextAnalyzer {
+        TextAnalyzer::builder(NgramTokenizer::new(3, 3, false).unwrap())
             .filter(LowerCaser)
             .filter(DiacriticFoldFilter)
             .filter(IncrementPositionFilter)
-            .build();
-        index.tokenizers().register("trigram", trigram);
+            .build()
+    }
+
+    /// Register the same diacritic folding on both indexed fields.
+    fn register_tokenizers(index: &Index) {
+        index
+            .tokenizers()
+            .register("trigram", Self::trigram_analyzer());
 
         // tantivy's "default" analyzer plus diacritic folding.
         let words_folded = TextAnalyzer::builder(SimpleTokenizer::default())
@@ -1038,63 +1142,9 @@ impl Indexer {
         Ok(())
     }
 
-    /// Add or update a document in the index
-    pub fn add_document(&self, id: &str, content: &str, timestamp: i64) -> IndexerResult<()> {
-        self.with_writer(|writer| {
-            let parent_len = content.len();
-
-            // Delete existing document with same ID (upsert semantics)
-            let id_term = tantivy::Term::from_field_text(self.item_id_field, id);
-            writer.delete_term(id_term);
-
-            if parent_len > CHUNK_PARENT_THRESHOLD_BYTES {
-                for chunk in chunk_slices(content) {
-                    self.add_search_unit_document(
-                        writer,
-                        id,
-                        &content[chunk.start..chunk.end],
-                        timestamp,
-                        parent_len,
-                        Some(chunk),
-                    )?;
-                }
-            } else {
-                self.add_search_unit_document(writer, id, content, timestamp, parent_len, None)?;
-            }
-
-            Ok(())
-        })
-    }
-
-    pub fn commit(&self) -> IndexerResult<()> {
-        // A successful commit can schedule merge work. Consume the writer and
-        // wait here so a later suspension never has to discover detached
-        // Tantivy workers that are no longer reachable from `self.writer`.
-        self.close_writer()
-    }
-
-    pub fn prepare_for_suspend(&self) -> IndexerResult<()> {
-        self.close_writer()
-    }
-
-    pub fn delete_document(&self, id: &str) -> IndexerResult<()> {
-        self.with_writer(|writer| {
-            let id_term = tantivy::Term::from_field_text(self.item_id_field, id);
-            writer.delete_term(id_term);
-            Ok(())
-        })
-    }
-
-    pub fn delete_all_documents(&self) -> IndexerResult<()> {
-        self.with_writer(|writer| {
-            writer.delete_all_documents()?;
-            Ok(())
-        })
-    }
-
     /// Tokenize text using the trigram tokenizer and return terms for the content field.
     fn trigram_terms(&self, text: &str) -> Vec<Term> {
-        let mut tokenizer = self.index.tokenizers().get("trigram").unwrap();
+        let mut tokenizer = Self::trigram_analyzer();
         let mut stream = tokenizer.token_stream(text);
         let mut terms = Vec::new();
         while let Some(token) = stream.next() {
@@ -1422,8 +1472,7 @@ impl Indexer {
         recall_filter: &RecallFilter,
         token: &CancellationToken,
     ) -> IndexerResult<Vec<SearchCandidate>> {
-        let reader = self.reader.read();
-        let searcher = reader.searcher();
+        let searcher = self.searcher()?;
         let final_query = self.build_phase_one_query(plan);
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let mut collapsed = Vec::new();
@@ -2009,23 +2058,37 @@ impl Indexer {
     }
 
     pub fn clear(&self) -> IndexerResult<()> {
-        // `delete_all_documents` drops the segments from the index metadata, but
-        // the underlying segment files (which hold verbatim stored `content`)
-        // linger on disk until garbage collection removes them. Clearing history
-        // must leave no recoverable plaintext, so force a GC after the commit.
-        self.with_writer(|writer| {
-            writer.delete_all_documents()?;
-            writer.commit()?;
-            writer.garbage_collect_files().wait()?;
-            Ok(())
-        })?;
-        self.reader.write().reload()?;
+        self.write_batch(|batch| batch.delete_all_documents())
+    }
+}
+
+#[cfg(test)]
+impl Indexer {
+    // Test fixtures accumulate plain documents, never an open Tantivy writer.
+    pub(crate) fn add_document(
+        &self,
+        id: &str,
+        content: &str,
+        timestamp: i64,
+    ) -> IndexerResult<()> {
+        self.fixture_documents
+            .lock()
+            .push((id.into(), content.into(), timestamp));
         Ok(())
     }
 
-    /// Get the number of documents in the index
-    pub fn num_docs(&self) -> u64 {
-        self.reader.read().searcher().num_docs()
+    pub(crate) fn commit(&self) -> IndexerResult<()> {
+        let documents = std::mem::take(&mut *self.fixture_documents.lock());
+        self.write_batch(|batch| {
+            for (id, content, timestamp) in documents {
+                batch.add_document(&id, &content, timestamp)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn num_docs(&self) -> u64 {
+        self.searcher().unwrap().num_docs()
     }
 }
 
@@ -2067,8 +2130,7 @@ mod tests {
         indexer.add_document("2", "shell output log", 1000).unwrap();
         indexer.commit().unwrap();
 
-        let reader = indexer.reader.read();
-        let searcher = reader.searcher();
+        let searcher = indexer.searcher().unwrap();
 
         // PhraseQuery for "hello" should match doc 1 (contiguous "hello")
         // but NOT doc 2 (has "hel" from "shell" but not contiguous "hello")
@@ -2115,7 +2177,11 @@ mod tests {
     fn test_indexer_creation() {
         let indexer = Indexer::new_in_memory().unwrap();
         assert_eq!(indexer.num_docs(), 0);
-        assert!(!indexer.index.settings().docstore_compress_dedicated_thread);
+        let lifecycle = indexer.lifecycle.read();
+        let IndexerLifecycle::Open { index, .. } = &*lifecycle else {
+            panic!("new indexer should be open");
+        };
+        assert!(!index.settings().docstore_compress_dedicated_thread);
     }
 
     #[test]
@@ -2126,35 +2192,88 @@ mod tests {
         indexer.commit().unwrap();
         assert_eq!(indexer.num_docs(), 1);
 
-        indexer.delete_document("1").unwrap();
-        indexer.commit().unwrap();
+        indexer
+            .write_batch(|batch| batch.delete_document("1"))
+            .unwrap();
         assert_eq!(indexer.num_docs(), 0);
     }
 
     #[test]
-    fn test_prepare_for_suspend_releases_writer_lock_and_reopens() {
+    fn aborted_rebuild_cannot_leak_into_the_next_commit() {
         let temp = tempfile::tempdir().unwrap();
         let indexer = Indexer::new(temp.path()).unwrap();
-
-        indexer.add_document("1", "hello world", 1000).unwrap();
-        assert!(indexer
-            .index
-            .writer::<tantivy::TantivyDocument>(15_000_000)
-            .is_err());
-
-        indexer.prepare_for_suspend().unwrap();
-        let external_writer = indexer
-            .index
-            .writer::<tantivy::TantivyDocument>(15_000_000)
+        indexer
+            .write_batch(|batch| batch.add_document("1", "original", 1000))
             .unwrap();
-        drop(external_writer);
 
-        indexer.add_document("2", "shell output log", 1000).unwrap();
-        indexer.commit().unwrap();
+        let result: IndexerResult<()> = indexer.write_batch(|batch| {
+            batch.delete_all_documents()?;
+            batch.add_document("2", "partial", 1100)?;
+            Err(IndexerError::Cancelled)
+        });
+        assert!(matches!(result, Err(IndexerError::Cancelled)));
+        indexer
+            .write_batch(|batch| batch.add_document("3", "later", 1200))
+            .unwrap();
 
-        let results = indexer.search("shell", 10).unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].id, "2");
+        assert_eq!(indexer.num_docs(), 2);
+        assert_eq!(indexer.search("original", 10).unwrap()[0].id, "1");
+        assert!(indexer.search("partial", 10).unwrap().is_empty());
+        assert_eq!(indexer.search("later", 10).unwrap()[0].id, "3");
+    }
+
+    #[test]
+    fn suspend_is_terminal_and_never_commits_an_aborted_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let indexer = Indexer::new(temp.path()).unwrap();
+        indexer
+            .write_batch(|batch| batch.add_document("1", "original", 1000))
+            .unwrap();
+        let result: IndexerResult<()> = indexer.write_batch(|batch| {
+            batch.delete_document("1")?;
+            Err(IndexerError::Cancelled)
+        });
+        assert!(matches!(result, Err(IndexerError::Cancelled)));
+        indexer.prepare_for_suspend().unwrap();
+        indexer.prepare_for_suspend().unwrap();
+        assert!(matches!(indexer.clear(), Err(IndexerError::Suspended)));
+        assert!(matches!(
+            indexer.search("original", 10),
+            Err(IndexerError::Suspended)
+        ));
+
+        let reopened = Indexer::new(temp.path()).unwrap();
+        assert_eq!(reopened.search("original", 10).unwrap()[0].id, "1");
+        reopened.clear().unwrap();
+        assert_eq!(reopened.num_docs(), 0);
+    }
+
+    #[test]
+    fn clear_removes_stored_content_and_releases_the_directory_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let indexer = Indexer::new(temp.path()).unwrap();
+        indexer
+            .write_batch(|batch| batch.add_document("1", "original", 1000))
+            .unwrap();
+        let old_store = temp.path().join(
+            indexer
+                .searcher()
+                .unwrap()
+                .index()
+                .searchable_segment_metas()
+                .unwrap()[0]
+                .relative_path(tantivy::index::SegmentComponent::Store),
+        );
+        assert!(old_store.exists());
+        indexer.clear().unwrap();
+        assert!(!old_store.exists());
+
+        let other = Indexer::new(temp.path()).unwrap();
+        assert_eq!(other.num_docs(), 0);
+        other
+            .write_batch(|batch| batch.add_document("2", "replacement", 1100))
+            .unwrap();
+        assert_eq!(indexer.search("replacement", 10).unwrap()[0].id, "2");
     }
 
     #[test]

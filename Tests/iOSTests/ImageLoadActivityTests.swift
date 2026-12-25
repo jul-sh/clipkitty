@@ -1,3 +1,4 @@
+import ClipKittyCore
 @testable import ClipKittyiOS
 import ImageIO
 import UIKit
@@ -200,19 +201,22 @@ final class ImageLoadActivityTests: XCTestCase {
     }
 
     func testDecodeLimiterNeverRunsMoreThanConfiguredConcurrency() async {
-        let limiter = DisplayImageDecodeLimiter(maximumConcurrentDecodes: 2)
+        let limiter = BoundedWorkQueue(label: "test.image-decode", maxConcurrent: 2)
         let probe = DecodeConcurrencyProbe()
         let release = DispatchSemaphore(value: 0)
 
-        for _ in 0 ..< 3 {
-            limiter.submit(id: UUID()) {
-                probe.started()
-                release.wait()
-                probe.finished()
+        let tasks = (0 ..< 3).map { _ in
+            Task {
+                await limiter.run { _ in
+                    probe.started()
+                    release.wait()
+                    probe.finished()
+                    return ()
+                }
             }
         }
 
-        await eventually { probe.snapshot().startedCount == 2 }
+        await eventually { probe.snapshot().startedCount == 2 && limiter.snapshot().pendingCount == 1 }
         XCTAssertEqual(limiter.snapshot().activeCount, 2)
         XCTAssertEqual(limiter.snapshot().pendingCount, 1)
         XCTAssertEqual(probe.snapshot().maximumActiveCount, 2)
@@ -223,12 +227,15 @@ final class ImageLoadActivityTests: XCTestCase {
 
         release.signal()
         release.signal()
+        for task in tasks {
+            _ = await task.value
+        }
         await eventually { limiter.snapshot().activeCount == 0 }
         XCTAssertEqual(limiter.snapshot().maximumObservedActiveCount, 2)
     }
 
     func testCancellingActiveDecodeReturnsPromptlyAndIgnoresLateResult() async {
-        let limiter = DisplayImageDecodeLimiter(maximumConcurrentDecodes: 1)
+        let limiter = BoundedWorkQueue(label: "test.image-decode", maxConcurrent: 1)
         let probe = DecodeConcurrencyProbe()
         let release = DispatchSemaphore(value: 0)
         let returned = expectation(description: "cancelled decode returned")
@@ -267,13 +274,16 @@ final class ImageLoadActivityTests: XCTestCase {
     }
 
     func testCancellingQueuedDecodeRemovesItBeforeWorkStarts() async {
-        let limiter = DisplayImageDecodeLimiter(maximumConcurrentDecodes: 1)
+        let limiter = BoundedWorkQueue(label: "test.image-decode", maxConcurrent: 1)
         let blockerRelease = DispatchSemaphore(value: 0)
         let blocker = DecodeConcurrencyProbe()
-        limiter.submit(id: UUID()) {
-            blocker.started()
-            blockerRelease.wait()
-            blocker.finished()
+        let blockingTask = Task {
+            await limiter.run { _ in
+                blocker.started()
+                blockerRelease.wait()
+                blocker.finished()
+                return ()
+            }
         }
         await eventually { blocker.snapshot().startedCount == 1 }
 
@@ -299,12 +309,13 @@ final class ImageLoadActivityTests: XCTestCase {
         XCTAssertEqual(limiter.snapshot().pendingCount, 0)
 
         blockerRelease.signal()
+        _ = await blockingTask.value
         await eventually { limiter.snapshot().activeCount == 0 }
         XCTAssertEqual(queuedWork.snapshot().startedCount, 0)
     }
 
-    func testAlreadyCancelledDecodeDoesNotLeakLimiterCancellationMarker() async {
-        let limiter = DisplayImageDecodeLimiter(maximumConcurrentDecodes: 1)
+    func testAlreadyCancelledDecodeDoesNotAcquireSlot() async {
+        let limiter = BoundedWorkQueue(label: "test.image-decode", maxConcurrent: 1)
         let work = DecodeConcurrencyProbe()
         let task = Task {
             do {
@@ -326,11 +337,12 @@ final class ImageLoadActivityTests: XCTestCase {
         let result = await task.value
         XCTAssertNil(result)
         XCTAssertEqual(work.snapshot().startedCount, 0)
-        XCTAssertEqual(limiter.snapshot().cancellationMarkerCount, 0)
+        XCTAssertEqual(limiter.snapshot().maximumObservedActiveCount, 0)
+        XCTAssertEqual(limiter.snapshot().pendingCount, 0)
     }
 
     func testDecodeTimeoutReturnsPromptlyAndIgnoresLateWorkerResult() async {
-        let limiter = DisplayImageDecodeLimiter(maximumConcurrentDecodes: 1)
+        let limiter = BoundedWorkQueue(label: "test.image-decode", maxConcurrent: 1)
         let probe = DecodeConcurrencyProbe()
         let release = DispatchSemaphore(value: 0)
         let image = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { context in
@@ -364,6 +376,47 @@ final class ImageLoadActivityTests: XCTestCase {
 
         release.signal()
         await eventually { limiter.snapshot().activeCount == 0 }
+    }
+
+    func testCompletedDecodeReleasesImageBeforeTimeout() async {
+        let limiter = BoundedWorkQueue(label: "test.image-release", maxConcurrent: 1)
+        weak var image: UIImage?
+        do {
+            let result = await DisplayImageDecodeCoordinator.run(timeout: 60, limiter: limiter) {
+                DisplayImageDecodeResult(image: UIImage(), decodedByteCost: 4, kind: .staticDownsampled)
+            }
+            XCTAssertNotNil(result)
+            image = result?.image
+        }
+        await eventually { limiter.snapshot().activeCount == 0 && image == nil }
+    }
+
+    func testQueuedDecodeTimesOutWhileRunningWorkerRetainsSlot() async {
+        let limiter = BoundedWorkQueue(label: "test.image-timeout", maxConcurrent: 1)
+        let release = DispatchSemaphore(value: 0)
+        let active = Task {
+            await limiter.run { _ in
+                release.wait()
+                return ()
+            }
+        }
+        await eventually { limiter.snapshot().activeCount == 1 }
+        let returned = expectation(description: "queued caller timed out")
+        let queued = Task {
+            let result = await DisplayImageDecodeCoordinator.run(timeout: 0.05, limiter: limiter) {
+                XCTFail("timed out work ran")
+                return nil
+            }
+            XCTAssertNil(result)
+            returned.fulfill()
+        }
+
+        await fulfillment(of: [returned], timeout: 2)
+        XCTAssertEqual(limiter.snapshot().activeCount, 1)
+        XCTAssertEqual(limiter.snapshot().pendingCount, 0)
+        release.signal()
+        _ = await active.value
+        await queued.value
     }
 
     private static func makeAnimatedGIF() throws -> Data {

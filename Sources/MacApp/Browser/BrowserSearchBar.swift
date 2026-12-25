@@ -111,6 +111,7 @@ struct BrowserSearchBar: View {
                     .scaleEffect(0.5)
                     .frame(width: 16, height: 16)
             case .idle,
+                 .suspended,
                  .loading(_, _, .debouncing),
                  .loading(_, _, .runningWaitingForSpinner),
                  .loaded,

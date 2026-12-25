@@ -1,4 +1,5 @@
 @testable import ClipKittyContentServices
+import ClipKittyCore
 @testable import ClipKittyiOS
 import ClipKittyRust
 import ImageIO
@@ -273,7 +274,7 @@ final class iOSClipboardServiceBulkCopyTests: XCTestCase {
 
     func testLinkMetadataImagePreparationSuspendsMainActorAndCancelsPromptly() async {
         let probe = BlockingLinkMetadataImageProcessorProbe()
-        let limiter = LinkMetadataImageWorkLimiter(maximumConcurrentWork: 1)
+        let limiter = BoundedWorkQueue(label: "test.link-metadata", maxConcurrent: 1)
         let task = Task { @MainActor in
             await LinkMetadataImagePreparer.prepare(
                 Data([1]),
@@ -301,34 +302,41 @@ final class iOSClipboardServiceBulkCopyTests: XCTestCase {
         }
     }
 
-    func testLinkMetadataImageLimiterReleasesCancelledQueuedPayload() async throws {
-        let limiter = LinkMetadataImageWorkLimiter(maximumConcurrentWork: 1)
+    func testLinkMetadataImageLimiterReleasesCancelledQueuedPayload() async {
+        let limiter = BoundedWorkQueue(label: "test.link-metadata", maxConcurrent: 1)
         let blocker = BlockingLinkMetadataLimiterWorkProbe()
-        let activeID = UUID()
-        limiter.submit(id: activeID) {
-            blocker.run()
+        let active = Task {
+            await limiter.run { _ in
+                blocker.run()
+                return ()
+            }
         }
         await eventually { blocker.hasStarted }
 
-        let queuedID = UUID()
         var retained: LinkMetadataRetainedWorkProbe? = LinkMetadataRetainedWorkProbe()
-        let weakRetained = WeakLinkMetadataRetainedWorkProbe(retained)
-        let cancellation = LinkMetadataLimiterCancellationProbe()
-        try Self.submitRetainedLinkMetadataWork(
-            retained: XCTUnwrap(retained),
-            id: queuedID,
-            limiter: limiter,
-            cancellation: cancellation
-        )
-        XCTAssertEqual(limiter.snapshot().pendingCount, 1)
+        weak var weakRetained: LinkMetadataRetainedWorkProbe?
+        weakRetained = retained
+        let queued = Task { [payload = retained] in
+            await LinkMetadataImagePreparer.prepare(
+                Data([1]),
+                limiter: limiter,
+                processor: { data, _ in
+                    payload?.touch()
+                    XCTFail("cancelled work ran")
+                    return data
+                }
+            )
+        }
+        await eventually { limiter.snapshot().pendingCount == 1 }
         retained = nil
-
-        limiter.cancel(id: queuedID)
-
+        XCTAssertNotNil(weakRetained)
+        queued.cancel()
+        let result = await queued.value
+        XCTAssertNil(result)
         XCTAssertEqual(limiter.snapshot().pendingCount, 0)
-        XCTAssertTrue(cancellation.wasCalled)
-        XCTAssertNil(weakRetained.value)
+        await eventually { weakRetained == nil }
         blocker.release()
+        _ = await active.value
         await eventually { limiter.snapshot().activeCount == 0 }
     }
 
@@ -358,7 +366,7 @@ final class iOSClipboardServiceBulkCopyTests: XCTestCase {
     }
 
     func testPasteboardImageAnalysisRejectsMalformedAdvertisedBytes() {
-        XCTAssertNil(PasteboardImageInspector.analyze(Data("not an image".utf8)))
+        XCTAssertNil(try PasteboardImageInspector.analyze(Data("not an image".utf8)))
     }
 
     func testPasteboardImageAnalysisAcceptsDecodableImage() throws {
@@ -629,6 +637,32 @@ final class iOSClipboardServiceBulkCopyTests: XCTestCase {
         XCTAssertEqual(result, .ignored)
     }
 
+    func testSynchronousProviderCompletionWinsOnceWithoutCancellingProgress() async {
+        let progress = Progress(totalUnitCount: 1)
+        let result: Int? = await withCancellableProgress { finish in
+            finish(1)
+            finish(2)
+            return progress
+        }
+        XCTAssertEqual(result, 1)
+        XCTAssertFalse(progress.isCancelled)
+    }
+
+    func testCancellationDuringProviderStartupCancelsLateProgressAndIgnoresResult() async {
+        let progress = Progress(totalUnitCount: 1)
+        let task = Task<Int?, Never> {
+            await withCancellableProgress { finish in
+                withUnsafeCurrentTask { $0?.cancel() }
+                finish(1)
+                return progress
+            }
+        }
+
+        let result = await task.value
+        XCTAssertNil(result)
+        XCTAssertTrue(progress.isCancelled)
+    }
+
     func testAutomaticLoaderSuspendsMainActorAndCancelsProviderProgress() async {
         let probe = ProviderLoadProbe()
         let progress = Progress(totalUnitCount: 1)
@@ -733,19 +767,6 @@ final class iOSClipboardServiceBulkCopyTests: XCTestCase {
             maximumOutputByteCount: 4096,
             validationThumbnailDimension: 8
         )
-    }
-
-    private static func submitRetainedLinkMetadataWork(
-        retained: LinkMetadataRetainedWorkProbe,
-        id: UUID,
-        limiter: LinkMetadataImageWorkLimiter,
-        cancellation: LinkMetadataLimiterCancellationProbe
-    ) {
-        limiter.submit(id: id, cancelPending: {
-            cancellation.call()
-        }) {
-            retained.touch()
-        }
     }
 
     private static let onePixelPNG = Data(base64Encoded:
@@ -978,29 +999,4 @@ private final class BlockingLinkMetadataLimiterWorkProbe: @unchecked Sendable {
 
 private final class LinkMetadataRetainedWorkProbe: @unchecked Sendable {
     func touch() {}
-}
-
-private final class LinkMetadataLimiterCancellationProbe: @unchecked Sendable {
-    private let lock = NSLock()
-    private var called = false
-
-    var wasCalled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return called
-    }
-
-    func call() {
-        lock.lock()
-        called = true
-        lock.unlock()
-    }
-}
-
-private final class WeakLinkMetadataRetainedWorkProbe {
-    private(set) weak var value: LinkMetadataRetainedWorkProbe?
-
-    init(_ value: LinkMetadataRetainedWorkProbe?) {
-        self.value = value
-    }
 }

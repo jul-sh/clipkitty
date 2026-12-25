@@ -92,6 +92,18 @@ final class DeferredStoreRepositoryTests: XCTestCase {
         XCTAssertTrue(underlying is StoreUnavailableError)
     }
 
+    func testLaunchMaintenanceFinishesMultipleBatchesWithoutSyncEngine() async throws {
+        let store = try makeStore()
+        let repository = ClipboardRepository(store: store)
+        for index in 0 ..< 65 {
+            _ = try store.saveText(text: "queued clip \(index)", sourceApp: nil, sourceAppBundleId: nil)
+        }
+        XCTAssertEqual(try store.enqueueFullIndexRebuild(), 65)
+        let processed = try await repository.resumeIndexMaintenance().get()
+        XCTAssertEqual(processed, 66) // Reset plus each live clip.
+        XCTAssertEqual(try store.processIndexQueue(maxItems: 1), .completed(processed: 0))
+    }
+
     // MARK: - Deferred search
 
     func testSearchStartedWhilePendingCompletesAfterFulfill() async throws {
@@ -125,7 +137,7 @@ final class DeferredStoreRepositoryTests: XCTestCase {
         }
     }
 
-    func testSearchReportsCancelledWhenOpenIsRevoked() async {
+    func testSearchReportsUnavailableWhenOpenIsRevoked() async {
         let handle = DeferredStoreHandle()
         let repository = ClipboardRepository(deferredStore: handle)
 
@@ -135,8 +147,9 @@ final class DeferredStoreRepositoryTests: XCTestCase {
         }
         handle.revoke()
 
-        guard case .cancelled = await outcomeTask.value else {
-            return XCTFail("expected cancelled outcome once the open was revoked")
+        guard case let .failure(.databaseOperationFailed(_, error)) = await outcomeTask.value else {
+            return XCTFail("A revoked open cannot be retried as a cancelled search")
         }
+        XCTAssertTrue(error is StoreUnavailableError)
     }
 }
