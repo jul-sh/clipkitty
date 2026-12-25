@@ -300,6 +300,7 @@ struct HomeFeedView: View {
     /// own interactions.
     private var scrollableFeed: some View {
         let rows = filteredRows
+        let feedIdentifier = "feed.\(viewModel.activeFilterKind.rawValue).\(feedLoadPhase)"
         let chunks: [CardRowChunk] = if case let .packedRows(rowWidth) = feedLayout {
             CardRowChunk.pack(rows, rowWidth: rowWidth)
         } else {
@@ -342,13 +343,32 @@ struct HomeFeedView: View {
         .onPreferenceChange(PendingImagePlaceholderCount.self) { count in
             pendingImagePlaceholders = count
         }
-        .accessibilityIdentifier("feed.\(viewModel.activeFilterKind.rawValue).\(feedLoadPhase)")
+        .accessibilityIdentifier(feedIdentifier)
         .onGeometryChange(for: FeedLayout.self) { proxy in
             FeedLayout(containerWidth: proxy.size.width)
         } action: { layout in
             feedLayout = layout
         }
+        #if ENABLE_TEST_FIXTURES && targetEnvironment(simulator)
+        .onChange(of: "\(feedIdentifier)\n\(viewModel.contentState.request.text)", initial: true) { _, state in
+            reportScreenshotFeed(state)
+        }
+        .onDisappear { reportScreenshotFeed("hidden") }
+        #endif
     }
+
+    #if ENABLE_TEST_FIXTURES && targetEnvironment(simulator)
+        /// Let the capture runner observe the same readiness signal without
+        /// asking XCTest to snapshot every card during layout and decoding.
+        private func reportScreenshotFeed(_ state: String) {
+            guard let path = ProcessInfo.processInfo.environment["CLIPKITTY_SCREENSHOT_FEED"] else { return }
+            do {
+                try state.write(toFile: path, atomically: true, encoding: .utf8)
+            } catch {
+                assertionFailure("Unable to report screenshot feed state: \(error)")
+            }
+        }
+    #endif
 
     private func scrollRestorationTarget(rows: [DisplayRow], chunks: [CardRowChunk]) -> String? {
         guard !hasRestoredScroll, let topClipID = restoration.feed?.topClipID else { return nil }

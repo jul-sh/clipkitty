@@ -508,9 +508,29 @@ fn is_ios_simulator_startup_failure_log(log: &str) -> bool {
         || log.contains("Early unexpected exit, operation never finished bootstrapping")
 }
 
-/// Build ClipKitty for testing, boot the target simulator, and install the
-/// app so the capture run starts from a known-good device. Returns the UDID
-/// the device name resolved to; every later build/test step reuses it.
+fn existing_screenshot_simulator(device_name: &str, reporter: &Reporter) -> Result<Option<String>> {
+    // Hosted images list the same device on several runtimes. Taking the
+    // first match picked iOS 27.0 even with Xcode 27.2. Start clean on the
+    // newest compatible runtime in Actions, but reuse local devices.
+    if env::var_os("GITHUB_ACTIONS").is_some() {
+        return Ok(None);
+    }
+    let list = Runner::new(reporter, "xcrun")
+        .args(["simctl", "list", "devices", "available", "-j"])
+        .capture_stderr()
+        .output()?;
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&list.stdout).context("parsing `simctl list devices -j` output")?;
+    Ok(parsed["devices"]
+        .as_object()
+        .into_iter()
+        .flat_map(|runtimes| runtimes.values())
+        .flat_map(|devices| devices.as_array().into_iter().flatten())
+        .find(|device| device["name"].as_str() == Some(device_name))
+        .and_then(|device| device["udid"].as_str().map(ToOwned::to_owned)))
+}
+
+/// Build once and reuse this device and its test products for every locale.
 fn prepare_ios_simulator(
     repo: &RepoRoot,
     plan: ScreenshotPlan,
@@ -521,26 +541,10 @@ fn prepare_ios_simulator(
         .split("name=")
         .nth(1)
         .context("iOS destination has no device name")?;
-
-    let list = Runner::new(reporter, "xcrun")
-        .args(["simctl", "list", "devices", "available", "-j"])
-        .capture_stderr()
-        .output()?;
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&list.stdout).context("parsing `simctl list devices -j` output")?;
-    let existing_udid = parsed["devices"]
-        .as_object()
-        .into_iter()
-        .flat_map(|runtimes| runtimes.values())
-        .flat_map(|devices| devices.as_array().into_iter().flatten())
-        .find(|device| device["name"].as_str() == Some(device_name))
-        .and_then(|device| device["udid"].as_str().map(ToOwned::to_owned));
-    let udid = match existing_udid {
+    let udid = match existing_screenshot_simulator(device_name, reporter)? {
         Some(udid) => udid,
         None => {
-            // Runner images don't pre-create every supported model. Let
-            // simctl choose the newest installed runtime compatible with
-            // this device type (27.1 is Duo-only, unlike 27.0).
+            // Omit the runtime so simctl picks the newest compatible one.
             Runner::new(reporter, "xcrun")
                 .args(["simctl", "create", device_name, device_name])
                 .capture_stderr()
@@ -556,9 +560,8 @@ fn prepare_ios_simulator(
         "Preparing the iOS simulator `{device_name}` ({udid})..."
     ));
 
-    // Build the app up front. This uses the same derived data as the capture,
-    // so the subsequent `xcodebuild test` reuses the products instead of
-    // rebuilding.
+    // Each locale runs test-without-building against this scheme, simulator,
+    // and derived data. The test reads the locale and database at launch.
     let workspace = repo.join("ClipKitty.xcworkspace");
     let destination = format!("platform=iOS Simulator,id={udid}");
     Runner::new(reporter, "xcodebuild")
@@ -835,16 +838,15 @@ fn run_screenshot_xcodebuild(
     reporter: &Reporter,
 ) -> Result<std::process::ExitStatus> {
     let workspace = repo.join("ClipKitty.xcworkspace");
-    let ios_destination;
-    let destination = match runtime {
-        CaptureRuntime::MacOs => plan.destination,
-        CaptureRuntime::Ios { udid } => {
-            ios_destination = format!("platform=iOS Simulator,id={udid}");
-            &ios_destination
-        }
+    let (action, destination) = match runtime {
+        CaptureRuntime::MacOs => ("test", plan.destination.to_owned()),
+        CaptureRuntime::Ios { udid } => (
+            "test-without-building",
+            format!("platform=iOS Simulator,id={udid}"),
+        ),
     };
     let mut runner = Runner::new(reporter, "xcodebuild")
-        .args(["test", "-workspace"])
+        .args([action, "-workspace"])
         .arg(workspace.as_std_path())
         .arg("-scheme")
         .arg(plan.scheme)

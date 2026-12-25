@@ -39,6 +39,7 @@ final class ClipKittyiOSScreenshotTests: XCTestCase {
     private var app: XCUIApplication!
     private var locale: String!
     private var deviceKind: DeviceKind = .iPhone
+    private let feedPath = "/tmp/clipkitty_ios_feed_\(UUID().uuidString)"
 
     private static let localeConfigFile = "clipkitty_ios_screenshot_locale.txt"
     private static let dbConfigFile = "clipkitty_ios_screenshot_db.txt"
@@ -56,6 +57,7 @@ final class ClipKittyiOSScreenshotTests: XCTestCase {
 
         app = XCUIApplication()
         app.launchEnvironment["CLIPKITTY_SCREENSHOT_DB"] = screenshotDBPath
+        app.launchEnvironment["CLIPKITTY_SCREENSHOT_FEED"] = feedPath
 
         // Set the UI language for this locale
         app.launchArguments += ["-AppleLanguages", "(\(locale!))"]
@@ -93,6 +95,8 @@ final class ClipKittyiOSScreenshotTests: XCTestCase {
                 atomically: true, encoding: .utf8
             )
         }
+        app?.terminate()
+        try? FileManager.default.removeItem(atPath: feedPath)
         try super.tearDownWithError()
     }
 
@@ -137,9 +141,9 @@ final class ClipKittyiOSScreenshotTests: XCTestCase {
         }
         XCTAssertTrue(searchField.waitForExistence(timeout: 5),
                       "Search field not found for locale \(locale!)")
-        typeSearchQuery("dockr push", into: searchField)
-        sleep(2)
-        waitForFeedSettled(context: "search results")
+        let query = "dockr push"
+        typeSearchQuery(query, into: searchField)
+        waitForFeedSettled(query: query, context: "search results")
 
         let searchScreenshot = captureScreen()
         saveScreenshot(searchScreenshot, index: 2, name: "search")
@@ -227,13 +231,16 @@ final class ClipKittyiOSScreenshotTests: XCTestCase {
         XCTAssertTrue(select.waitForExistence(timeout: 5))
         select.tap()
 
+        // Wait for selection mode before tapping the card. The toolbar
+        // appears disabled until SwiftUI publishes the new selection.
+        let share = app.buttons["selection.shareButton"]
+        XCTAssertTrue(share.waitForExistence(timeout: 5))
         let firstCard = app.scrollViews.firstMatch.buttons.firstMatch
         XCTAssertTrue(firstCard.waitForExistence(timeout: 5),
                       "no card found for share screenshot (locale \(locale!))")
         firstCard.tap()
-        let share = app.buttons["selection.shareButton"]
-        XCTAssertTrue(share.waitForExistence(timeout: 5))
-        XCTAssertTrue(share.isEnabled)
+        XCTAssertTrue(share.wait(for: \.isEnabled, toEqual: true, timeout: 5),
+                      "Share stayed disabled after selecting the first card (locale \(locale!))")
         share.tap()
 
         let sheet = app.descendants(matching: .any)["shareSheet"]
@@ -292,13 +299,11 @@ final class ClipKittyiOSScreenshotTests: XCTestCase {
 
     // MARK: - Image-load settling
 
-    /// Blocks until the app reports the feed fully settled for the given
-    /// filter, via the feed's load-state accessibility identifier
-    /// (`feed.<filterKind>.settled`, the iOS counterpart of the Mac's
-    /// `ResultsState_<kind>_loaded` signal): the filter's query has loaded
-    /// and every in-flight card image fetch/decode has finished. Deterministic
-    /// on purpose — fixed sleeps kept shipping mid-decode captures on loaded
-    /// CI runners.
+    /// The simulator writes the feed identifier and query together whenever
+    /// either changes. A unique file per launch excludes previous locales.
+    /// Reading it avoids a full XCTest accessibility snapshot, which can
+    /// block for several minutes even when the app is idle. Matching the
+    /// query also distinguishes history from search under the same filter.
     ///
     /// The timeout is a failure backstop, not pacing — the wait returns as
     /// soon as the app settles. 240s accommodates a cold CI runner decoding a
@@ -306,39 +311,29 @@ final class ClipKittyiOSScreenshotTests: XCTestCase {
     /// queue (each wedge-netted at 60s in `DecodedImageView.decodeOffPool`).
     private func waitForFeedSettled(
         filterKind: String = "all",
+        query: String = "",
         timeout: TimeInterval = 240,
         context: String
     ) {
-        let settled = app.descendants(matching: .any)["feed.\(filterKind).settled"]
-        let deadline = Date().addingTimeInterval(timeout)
-        var isStable = false
-        while !isStable, Date() < deadline {
-            guard settled.waitForExistence(timeout: max(1, deadline.timeIntervalSinceNow)) else {
-                break
+        let expected = "feed.\(filterKind).settled\n\(query)"
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        var settledSince: ContinuousClock.Instant?
+        var state: String?
+        while deadline > .now {
+            state = try? String(contentsOfFile: feedPath, encoding: .utf8)
+            // Let the last frame reach the display and reject a transient
+            // settle before freshly mounted cards report their placeholders.
+            if state == expected {
+                let start = settledSince ?? .now
+                if .now - start >= .seconds(1) { return }
+                settledSince = start
+            } else {
+                settledSince = nil
             }
-            // One extra beat so the final decoded frame reaches the display
-            // buffer that `XCUIScreen.main.screenshot()` grabs — and to reject
-            // a transient settle: freshly landed rows can read settled for a
-            // frame before their placeholder cards flip the feed back to
-            // loading (the App Store iPhone Images screenshot shipped a
-            // placeholder card through exactly that frame). Only capture once
-            // the settle survives the beat.
-            sleep(1)
-            isStable = settled.exists
+            Thread.sleep(forTimeInterval: 0.1)
         }
-        if !isStable {
-            let prefix = "/tmp/clipkitty_\(deviceKind.filenameStem)_feed_failure"
-            try? app.debugDescription.write(
-                toFile: prefix + "_screenshot_test.log", atomically: true, encoding: .utf8
-            )
-            try? XCUIScreen.main.screenshot().pngRepresentation.write(
-                to: URL(fileURLWithPath: prefix + "_screenshot.png")
-            )
-        }
-        XCTAssertTrue(
-            isStable,
-            "Feed did not settle within \(Int(timeout))s (\(context), locale \(locale!)) — capturing would ship placeholder cards"
-        )
+        XCTFail("Feed did not settle within \(Int(timeout))s (\(context), locale \(locale!)). " +
+            "Expected \(expected.debugDescription), last observed \(state.debugDescription)")
     }
 
     // MARK: - Screen capture
