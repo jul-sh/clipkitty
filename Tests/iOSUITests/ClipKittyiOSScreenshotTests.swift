@@ -36,6 +36,13 @@ final class ClipKittyiOSScreenshotTests: XCTestCase {
         }
     }
 
+    private enum Phase {
+        case preparing
+        case launching
+        case capturing
+    }
+
+    private var phase: Phase = .preparing
     private var app: XCUIApplication!
     private var locale: String!
     private var deviceKind: DeviceKind = .iPhone
@@ -71,7 +78,9 @@ final class ClipKittyiOSScreenshotTests: XCTestCase {
         // the argument domain as a string, and the settings store's
         // `object(forKey:) as? Bool` read ignores it.
         app.launchArguments += ["-iOSPermissionHintDismissed", "<true/>"]
+        phase = .launching
         app.launch()
+        phase = .capturing
 
         // Let the feed mount and the visible cards kick off their image
         // fetch/decode tasks (the settled signal below can only be trusted
@@ -86,6 +95,13 @@ final class ClipKittyiOSScreenshotTests: XCTestCase {
 
     override func tearDownWithError() throws {
         if let run = testRun, run.totalFailureCount > 0 {
+            // XCTest can lose the launch handshake while the app is already
+            // displaying the feed. Only report this before launch returns.
+            if case .launching = phase, run.totalFailureCount == 1,
+               (try? String(contentsOfFile: feedPath, encoding: .utf8)) == "feed.all.settled\n"
+            {
+                print("ClipKitty: feed settled before XCTest attached")
+            }
             let path = "/tmp/clipkitty_\(deviceKind.filenameStem)_failure_screenshot.png"
             try? XCUIScreen.main.screenshot().pngRepresentation.write(
                 to: URL(fileURLWithPath: path)

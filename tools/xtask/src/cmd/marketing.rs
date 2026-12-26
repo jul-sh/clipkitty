@@ -422,18 +422,17 @@ fn run_screenshot_plan(
         clear_screenshot_sources(plan.platform, locale)?;
         let mut status = run_screenshot_xcodebuild(repo, plan, &runtime, &log_path, reporter)?;
         let mut copy_result = copy_screenshots(repo, plan, locale, reporter)?;
-        // A failed app test must never be hidden by a recapture. The one
-        // exception is a known CoreSimulator startup failure: no test has run
-        // and resetting the device service is the documented recovery.
+        // Recover once only if automation never attached. A partial capture
+        // or a failed app assertion must fail the job on the first attempt.
         if let CaptureRuntime::Ios { udid } = &runtime {
             if !status.success()
-                && matches!(copy_result, ScreenshotCopy::Incomplete { .. })
+                && matches!(copy_result, ScreenshotCopy::Incomplete { copied: 0, .. })
                 && is_ios_simulator_startup_failure(&log_path)
             {
                 reporter.info(&format!(
-                    "CoreSimulator did not initialize for {locale_code}; resetting once before the final capture attempt."
+                    "Simulator automation failed to start for {locale_code}. Restarting {udid} once."
                 ));
-                reset_ios_simulators(reporter);
+                reset_ios_simulator(udid, reporter);
                 boot_ios_simulator(udid, reporter)?;
                 clear_screenshot_sources(plan.platform, locale)?;
                 status = run_screenshot_xcodebuild(repo, plan, &runtime, &log_path, reporter)?;
@@ -484,9 +483,7 @@ fn screenshot_db_name(locale: MarketingLocale) -> String {
     }
 }
 
-/// Returns whether the xcodebuild log proves that CoreSimulator failed before
-/// it could run the screenshot test. This deliberately excludes ordinary test
-/// failures: those should fail first-pass rather than be hidden by a retry.
+/// Recover only when the simulator or XCTest failed before capture started.
 fn is_ios_simulator_startup_failure(log_path: &Utf8Path) -> bool {
     let Ok(log) = fs::read_to_string(log_path.as_std_path()) else {
         return false;
@@ -500,10 +497,19 @@ fn is_ios_simulator_startup_failure_log(log: &str) -> bool {
         .lines()
         .any(|line| line.contains("Test Case ") && line.contains(" started."))
     {
-        return false;
+        // A missing PID alone could be a real app launch failure. Require
+        // independent evidence from the app's per-launch feed file and a
+        // single XCTest launch error, before any UI assertion ran.
+        let mut errors = log.lines().filter(|line| line.contains("error:"));
+        return log.contains("ClipKitty: feed settled before XCTest attached")
+            && errors.next().is_some_and(|line| {
+                line.contains("Application 'com.eviljuliette.clipkitty' does not have a process ID")
+            })
+            && errors.next().is_none();
     }
     log.contains("Unable to determine SimDeviceSet")
         || log.contains("Failed to initialize simulator device set")
+        || log.contains("xcodebuild: error: Unable to find a device matching the provided destination specifier")
         || (log.contains("CoreSimulator") && log.contains("RequestDenied"))
         || log.contains("Early unexpected exit, operation never finished bootstrapping")
 }
@@ -626,25 +632,22 @@ fn boot_ios_simulator(udid: &str, reporter: &Reporter) -> Result<()> {
     Ok(())
 }
 
-/// Shut down all booted simulators before the one CoreSimulator startup
-/// recovery attempt. Best-effort: a failure here is logged, not propagated.
-fn reset_ios_simulators(reporter: &Reporter) {
+/// Restart only the simulator used by the capture. It may already be down.
+fn reset_ios_simulator(udid: &str, reporter: &Reporter) {
     let result = Runner::new(reporter, "xcrun")
-        .args(["simctl", "shutdown", "all"])
+        .args(["simctl", "shutdown", udid])
         .capture_stderr()
         .status();
     match result {
-        Ok(status) if status.success() => {
-            reporter.info("Shut down booted simulators before the recovery attempt.");
-        }
+        Ok(status) if status.success() => {}
         Ok(status) => {
             reporter.info(&format!(
-                "`simctl shutdown all` exited with {status}; continuing."
+                "`simctl shutdown {udid}` exited with {status}; continuing."
             ));
         }
         Err(err) => {
             reporter.info(&format!(
-                "`simctl shutdown all` failed to run: {err}; continuing."
+                "`simctl shutdown {udid}` failed to run: {err}; continuing."
             ));
         }
     }
@@ -1939,6 +1942,9 @@ mod tests {
     #[test]
     fn simulator_recovery_excludes_app_test_failures() {
         assert!(is_ios_simulator_startup_failure_log(
+            "xcodebuild: error: Unable to find a device matching the provided destination specifier:"
+        ));
+        assert!(is_ios_simulator_startup_failure_log(
             "Error Domain=com.apple.CoreSimulator.SimError Code=400 \\\"Unable to determine SimDeviceSet\\\""
         ));
         assert!(is_ios_simulator_startup_failure_log(
@@ -1953,6 +1959,24 @@ mod tests {
         assert!(!is_ios_simulator_startup_failure_log(
             "Test Case '-[ClipKittyiOSUITests testTakeMarketingScreenshots]' started.\nEarly unexpected exit, operation never finished bootstrapping"
         ));
+    }
+
+    #[test]
+    fn lost_launch_handshake_requires_a_settled_app_and_only_the_pid_error() {
+        let started = "Test Case 'testTakeMarketingScreenshots' started.";
+        let pid_error = "Tests.swift:74: error: Application 'com.eviljuliette.clipkitty' does not have a process ID";
+        let settled = "ClipKitty: feed settled before XCTest attached";
+        let assertion = "Tests.swift:236: error: XCTAssertTrue failed";
+        let lost_handshake = format!("{started}\n{pid_error}\n{settled}");
+        assert!(is_ios_simulator_startup_failure_log(&lost_handshake));
+        for failure in [
+            format!("{started}\n{pid_error}"),
+            format!("{started}\n{assertion}\n{settled}"),
+            format!("{lost_handshake}\n{assertion}"),
+            format!("{started}\n{assertion}\n{pid_error}\n{settled}"),
+        ] {
+            assert!(!is_ios_simulator_startup_failure_log(&failure), "{failure}");
+        }
     }
 
     #[test]

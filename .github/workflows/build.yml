@@ -128,6 +128,9 @@ jobs:
       - name: Run Rust library tests
         run: nix develop --no-update-lock-file --experimental-features 'nix-command flakes' .#default --command cargo test --manifest-path purr/Cargo.toml --lib --locked
 
+      - name: Test build and screenshot tooling
+        run: nix develop --no-update-lock-file --experimental-features 'nix-command flakes' .#default --command cargo test -p xtask --lib --locked
+
       # Populate the full Tuist workspace cache before the Apple jobs start.
       # Building only the Rust overlay leaves SwiftPM and crate dependencies
       # cold. Concurrent cold builds throttle the cache and exhaust the
