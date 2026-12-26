@@ -1079,13 +1079,8 @@ final class ClipKittyUITests: XCTestCase {
         // thread was blocked when the synthetic key event was delivered.
         var typingSamples: [(scene: String, query: String, latenciesMs: [Double])] = []
 
-        /// Helper to type with natural delays. Skips the post-delay on the
-        /// first input unit when the search field is currently empty, so the
-        /// first match appears without artificial latency. Latin-script
-        /// localized videos type in small chunks to avoid XCUITest overhead.
-        /// Cyrillic and CJK input must remain character-by-character: XCTest's
-        /// synthetic keyboard intermittently rejects multi-character events
-        /// for those scripts.
+        /// XCTest's synthetic keyboard intermittently rejects Cyrillic and
+        /// CJK input. Paste these units with a single Command-V event.
         func requiresInputMethod(_ text: String) -> Bool {
             text.unicodeScalars.contains { scalar in
                 scalar.value > 0x024F && !(0x1E00 ... 0x1EFF).contains(scalar.value)
@@ -1139,21 +1134,18 @@ final class ClipKittyUITests: XCTestCase {
         }
 
         func typingUnits(for text: String) -> [String] {
-            // Chunk every Latin-script query, including the untranslated
-            // English default. Each `typeText` call blocks until the app goes
-            // idle, so the per-character path pays that round-trip once per
-            // letter: English measured a 200ms mean against 110ms for French,
-            // which was already chunked, purely because it took this branch.
-            //
-            // A scalar above Latin Extended Additional indicates one of the
-            // Cyrillic/CJK marketing locales, where XCTest's synthetic
-            // keyboard intermittently rejects multi-character events, so
-            // those keep the proven character-at-a-time path.
+            // Every input event waits for the app to become idle. Russian
+            // queries took 36 separate pastes and exceeded the recording
+            // budget on a loaded runner. Pairs keep the typing visible with
+            // 19 pastes. Short CJK queries still appear one character at a time.
+            let chunkSize: Int
             if requiresInputMethod(text) {
-                return text.map(String.init)
+                guard screenshotLocale == "ru" else { return text.map(String.init) }
+                chunkSize = 2
+            } else {
+                chunkSize = 4
             }
 
-            let chunkSize = 4
             var units: [String] = []
             var current = ""
             current.reserveCapacity(chunkSize)
