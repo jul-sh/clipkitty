@@ -1,6 +1,8 @@
 name: Build and Release
 
-# Apple jobs fan out after the Rust checks and workspace cache build.
+# After the Rust checks and workspace cache build, start two Apple builds,
+# two platform test jobs and one video shard. Stagger the remaining captures
+# to avoid requesting every hosted Mac at once.
 # Each publication job waits for the checks that establish its inputs.
 # The site depends on its marketing assets. The appcast waits for the site
 # attempt to serialize gh-pages writes. A site failure cannot block updates.
@@ -8,12 +10,10 @@ name: Build and Release
 #   version ─────────────┐
 #   rust-tests + cache ──┤
 #   macos-build ─────────┤   (parallel checks / artifact producers)
-#   ios-smoke ───────────┤
 #   ios-build ───────────┤
-#   ios-tests ───────────┤
+#   ios-tests ───────────┤   (smoke build and unit tests)
 #   ios-screenshots ─────┤   (matrix: iphone, iphone-max, iphone-duo, ipad)
-#   macos-tests ─────────┤
-#   macos-uitests ───────┤
+#   macos-tests ─────────┤   (unit and UI tests)
 #   macos-marketing ─────┤
 #   intro-video-capture ── intro-videos ─┘   (matrix: two balanced locale shards)
 #         │
@@ -509,40 +509,6 @@ jobs:
             subjects/binary/ClipKitty
             subjects/hardened/ClipKitty-Hardened.zip
 
-  # Hermetic nix build proving the iOS target compiles; no signing, no
-  # workspace, so it gives the fastest iOS compile feedback we have.
-  ios-smoke:
-    name: iOS Smoke Build
-    needs: rust-tests
-    runs-on: xcode-27
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          lfs: true
-
-      - name: Select iOS Xcode
-        uses: ./.github/actions/setup-xcode
-
-      - name: Set up Nix
-        uses: ./.github/actions/setup-nix
-        with:
-          dev-shell: "false"
-
-      - name: Build iOS Smoke Test
-        # 50 min, not 15: unlike the other Nix jobs, this one has no separate
-        # `make workspace` step to absorb a cold purr-* build — the Rust
-        # cross-compile happens inside this step, on top of the smoke build
-        # itself. The shared Nix cache makes the cold case rare, but when the
-        # GitHub cache API rate-limits (HTTP 418) the substituter is disabled
-        # for the whole job and every purr-* target rebuilds from source
-        # (~19 min each, partially parallel — run 28756804534 was still
-        # building at the old 30-min cutoff). The timeout has to survive a
-        # fully cold, cache-less build.
-        timeout-minutes: 50
-        run: nix build '.#checks.aarch64-darwin.clipkitty-ios-smoke-build' -L
-
   # Release-configuration iOS build with App Store provisioning; catches
   # signing/config breakage without waiting for the full publish job.
   ios-build:
@@ -612,7 +578,7 @@ jobs:
   # captures. Keeping this on pull requests makes layout-policy regressions
   # actionable before the push-only screenshot jobs run.
   ios-tests:
-    name: iOS Unit Tests
+    name: iOS Smoke Build and Unit Tests
     needs: rust-tests
     runs-on: xcode-27
 
@@ -627,6 +593,19 @@ jobs:
 
       - name: Set up Nix
         uses: ./.github/actions/setup-nix
+
+      - name: Build iOS Smoke Test
+        # 50 min, not 15: unlike the other Nix jobs, this one has no separate
+        # `make workspace` step to absorb a cold purr-* build — the Rust
+        # cross-compile happens inside this step, on top of the smoke build
+        # itself. The shared Nix cache makes the cold case rare, but when the
+        # GitHub cache API rate-limits (HTTP 418) the substituter is disabled
+        # for the whole job and every purr-* target rebuilds from source
+        # (~19 min each, partially parallel — run 28756804534 was still
+        # building at the old 30-min cutoff). The timeout has to survive a
+        # fully cold, cache-less build.
+        timeout-minutes: 50
+        run: nix build '.#checks.aarch64-darwin.clipkitty-ios-smoke-build' --no-link -L
 
       - name: Install Tuist
         run: nix profile install --no-update-lock-file .#tuist
@@ -668,7 +647,7 @@ jobs:
   # a failure on one device surfaces without waiting for the other.
   ios-screenshots:
     name: iOS Screenshots (${{ matrix.device }})
-    needs: rust-tests
+    needs: ios-tests
     if: github.event_name != 'pull_request'
     # The app requires the iOS 27.1+ SDK, and Duo needs its simulator runtime.
     runs-on: xcode-27
@@ -740,8 +719,8 @@ jobs:
             /tmp/clipkitty_*marketing_*.png
           if-no-files-found: ignore
 
-  macos-uitests:
-    name: macOS UI Tests
+  macos-tests:
+    name: macOS Unit and UI Tests
     needs: rust-tests
     runs-on: macos-26
 
@@ -750,11 +729,6 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           lfs: true
-
-      - name: Configure macOS scrollbar behavior
-        run: |
-          defaults write -g AppleShowScrollBars -string WhenScrolling
-          killall cfprefsd || true
 
       - name: Set up Nix
         uses: ./.github/actions/setup-nix
@@ -771,6 +745,22 @@ jobs:
 
       - name: Generate Xcode Workspace
         uses: ./.github/actions/generate-workspace
+
+      - name: Run Unit Tests
+        timeout-minutes: 30
+        run: |
+          xcodebuild test \
+            -workspace ClipKitty.xcworkspace \
+            -scheme ClipKitty \
+            -destination "platform=macOS,arch=arm64" \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            -only-testing:ClipKittyTests
+
+      - name: Configure macOS scrollbar behavior
+        run: |
+          defaults write -g AppleShowScrollBars -string WhenScrolling
+          killall cfprefsd || true
 
       - name: Run UI Tests
         # 75, not 45: this step's xcodebuild runs the Xcode pre-build action,
@@ -822,47 +812,11 @@ jobs:
             xcodebuild-test.log
           if-no-files-found: ignore
 
-  macos-tests:
-    name: macOS Unit Tests
-    needs: rust-tests
-    runs-on: macos-26
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          lfs: true
-
-      - name: Set up Nix
-        uses: ./.github/actions/setup-nix
-
-      - name: Install Tuist
-        run: nix profile install --no-update-lock-file .#tuist
-
-      - name: Setup Swift
-        uses: swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a # v2
-        with:
-          swift-version: "6.2"
-
-      - name: Generate Xcode Workspace
-        uses: ./.github/actions/generate-workspace
-
-      - name: Run Unit Tests
-        timeout-minutes: 30
-        run: |
-          xcodebuild test \
-            -workspace ClipKitty.xcworkspace \
-            -scheme ClipKitty \
-            -destination "platform=macOS,arch=arm64" \
-            -derivedDataPath DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            -only-testing:ClipKittyTests
-
   # macOS marketing screenshots and the site icon; consumed by gh-pages and
   # the App Store upload.
   macos-marketing:
     name: macOS Marketing Assets
-    needs: rust-tests
+    needs: macos-tests
     runs-on: macos-26
 
     steps:
@@ -895,7 +849,7 @@ jobs:
         run: make check
 
       # Materialize the generated workspace in its own unbounded step, the
-      # way ios-build / macos-uitests do. `make screenshots-macos` also
+      # way ios-build / macos-tests do. `make screenshots-macos` also
       # generates it internally, but building it here keeps the heavy Nix
       # graph out of the timed screenshot budget: when the shared cache is
       # throttled (all gated jobs restore the same graph at once, which can
@@ -952,6 +906,7 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - shard: a
@@ -1086,7 +1041,7 @@ jobs:
   # Screenshot/video jobs are allowed to skip only on PRs, where their job
   # conditions intentionally disable them. Every other result must succeed.
   build:
-    needs: [version, rust-tests, macos-build, ios-smoke, ios-build, ios-tests, ios-screenshots, macos-tests, macos-uitests, macos-marketing, intro-videos]
+    needs: [version, rust-tests, macos-build, ios-build, ios-tests, ios-screenshots, macos-tests, macos-marketing, intro-videos]
     runs-on: ubuntu-latest
     if: always()
 
@@ -1119,7 +1074,7 @@ jobs:
   # Stable publication belongs exclusively to promote-appstore-release.yml.
   release:
     name: Publish Beta Release
-    needs: [version, rust-tests, macos-build, macos-attestation, ios-smoke, ios-build, ios-tests, ios-screenshots, macos-tests, macos-uitests, macos-marketing, intro-videos]
+    needs: [version, rust-tests, macos-build, macos-attestation, ios-build, ios-tests, ios-screenshots, macos-tests, macos-marketing, intro-videos]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     concurrency:
@@ -1631,7 +1586,7 @@ jobs:
   # Upload to App Store Connect via ASC CLI
   appstore:
     runs-on: macos-26
-    needs: [rust-tests, macos-build, macos-tests, macos-uitests, macos-marketing, intro-videos]
+    needs: [rust-tests, macos-build, macos-tests, macos-marketing, intro-videos]
     if: github.event_name == 'push' && github.ref_name == 'main'
 
     steps:
