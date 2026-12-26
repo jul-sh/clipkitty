@@ -1,0 +1,73 @@
+name: Recover unassigned macOS runners
+
+on:
+  workflow_run:
+    workflows: [Build and Release]
+    branches: [main]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  recover:
+    # Only trusted pushes to this repository. Never check out code, read
+    # artifacts or execute anything from the triggering workflow.
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/build.yml' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - name: Request runners only for jobs GitHub never started
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          run="$repo/actions/runs/$RUN_ID"
+          jobs=$(gh api "$run/jobs?filter=latest&per_page=100")
+          # The required aggregate fails when a prerequisite is cancelled.
+          # Every other unsuccessful job must be an unassigned Mac.
+          if ! jq -e '
+            .total_count == (.jobs | length) and
+            all(.jobs[];
+              .conclusion == "success" or .conclusion == "skipped" or
+              (.name == "build" and .conclusion == "failure") or
+              (.conclusion == "cancelled" and .runner_id == 0 and .steps == [] and
+                (.labels == ["macos-26"] or .labels == ["xcode-27"])))
+          ' <<< "$jobs" >/dev/null; then
+            echo "A job failed or was cancelled after assignment. Leaving the run unchanged."
+            exit 0
+          fi
+          mapfile -t ids < <(jq -r '.jobs[] | select(.conclusion == "cancelled") | .id' <<< "$jobs")
+          (( ${#ids[@]} > 0 )) || exit 0
+          for id in "${ids[@]}"; do
+            annotations=$(gh api "$repo/check-runs/$id/annotations")
+            jq -e 'any(.[]; .annotation_level == "failure" and
+              .message == "The job was not acquired by Runner of type hosted even after multiple attempts")' \
+              <<< "$annotations" >/dev/null || exit 0
+          done
+
+          # A newer push or an intervening attempt supersedes this event.
+          [[ $(gh api "$repo/commits/main" --jq .sha) == "$HEAD_SHA" ]] || exit 0
+          current=$(gh api "$run")
+          jq -e --argjson attempt "$ATTEMPT" '
+            .run_attempt == $attempt and .status == "completed" and .conclusion == "failure"
+          ' <<< "$current" >/dev/null || exit 0
+          echo "Requesting capacity for ${#ids[@]} unassigned job(s) in run $RUN_ID."
+          if (( ${#ids[@]} == 1 )); then
+            gh api --method POST "$repo/actions/jobs/${ids[0]}/rerun"
+          else
+            gh api --method POST "$run/rerun-failed-jobs"
+          fi
