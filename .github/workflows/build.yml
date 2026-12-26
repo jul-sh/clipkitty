@@ -1,13 +1,12 @@
 name: Build and Release
 
-# Job graph is deliberately wide: every check job starts immediately and runs
-# in parallel so failures surface as fast as possible. Artifact publication
-# fans in on the checks that establish its inputs. The site depends only on
-# its marketing assets; the appcast waits for the site attempt only to serialize
-# gh-pages writes, but an unrelated site failure cannot block update delivery.
+# Apple jobs fan out after the Rust checks and workspace cache build.
+# Each publication job waits for the checks that establish its inputs.
+# The site depends on its marketing assets. The appcast waits for the site
+# attempt to serialize gh-pages writes. A site failure cannot block updates.
 #
 #   version ─────────────┐
-#   rust-tests ──────────┤
+#   rust-tests + cache ──┤
 #   macos-build ─────────┤   (parallel checks / artifact producers)
 #   ios-smoke ───────────┤
 #   ios-build ───────────┤
@@ -104,62 +103,9 @@ jobs:
           echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
           echo "Final release version: $VERSION"
 
-  # Build the shared Nix graph every Apple job depends on — exactly once,
-  # before the parallel jobs fan out — and push it to the shared GitHub
-  # Actions Nix cache.
-  #
-  # The target is `.#clipkitty-generated` (the fully generated Tuist
-  # workspace), not just the purr-* Rust overlay: the overlay is a subset,
-  # and the marketing / UI-test / screenshot jobs run `make workspace` /
-  # `make screenshots`, which build the *whole* generated workspace graph —
-  # the purr overlay plus every crate and SwiftPM derivation (askama,
-  # tantivy, GRDB, Sparkle, …). Prewarming only the overlay left those
-  # jobs rebuilding that ~30 min graph themselves; the marketing job blew
-  # its 40 min budget rebuilding it before capturing a single screenshot.
-  #
-  # Why a dedicated job instead of letting the cache sort itself out: this
-  # graph is a ~30 min cold compile that every Apple job pulls in. When all
-  # those jobs start at once they each rebuild it AND hammer the GitHub
-  # Actions Cache concurrently, which throttles the cache API ("GitHub
-  # Actions Cache throttled Magic Nix Cache. Not trying to use it again on
-  # this run.") — so nothing is ever restored and the tightly-timed jobs
-  # blow their budget. One uncontended prewarm build populates the cache so
-  # the fan-out restores instead of recompiling.
-  prewarm-nix:
-    name: Prewarm Nix Cache
-    runs-on: macos-26
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          lfs: true
-
-      - name: Set up Nix
-        uses: ./.github/actions/setup-nix
-        with:
-          dev-shell: "false"
-
-      - name: Build shared workspace graph
-        # 90 min, not 45: a fully cold purr build for the five Rust targets is
-        # ~30 min on its own, and when the GitHub Actions cache throttles the
-        # Nix proxy even briefly, `fallback = true` rebuilds the vendored crate
-        # set (~12 min) instead of failing. 45 min left no room for both, and a
-        # timed-out attempt never reaches the retry below.
-        timeout-minutes: 90
-        # Fixed-output fetches inside the graph (SwiftPM binary targets such
-        # as Sparkle come from GitHub Releases) fail on transient 5xx. A
-        # failed derivation is not cached, so a retry only redoes that part.
-        run: |
-          for attempt in 1 2 3; do
-            if nix build '.#clipkitty-generated' -L; then
-              exit 0
-            fi
-            echo "::warning::nix build failed (attempt $attempt of 3); retrying in 60s"
-            sleep 60
-          done
-          exit 1
-
+  # Share one macOS runner and Nix installation. A second runner for cache
+  # preparation alone can fail to start under hosted runner capacity limits,
+  # blocking every Apple job even when the Rust checks have passed.
   rust-tests:
     name: Rust Tests
     runs-on: macos-26
@@ -182,13 +128,37 @@ jobs:
       - name: Run Rust library tests
         run: nix develop --no-update-lock-file --experimental-features 'nix-command flakes' .#default --command cargo test --manifest-path purr/Cargo.toml --lib --locked
 
+      # Populate the full Tuist workspace cache before the Apple jobs start.
+      # Building only the Rust overlay leaves SwiftPM and crate dependencies
+      # cold. Concurrent cold builds throttle the cache and exhaust the
+      # marketing and UI test jobs' time budgets.
+      - name: Build shared workspace graph
+        # 90 min, not 45: a fully cold purr build for the five Rust targets is
+        # ~30 min on its own, and when the GitHub Actions cache throttles the
+        # Nix proxy even briefly, `fallback = true` rebuilds the vendored crate
+        # set (~12 min) instead of failing. 45 min left no room for both, and a
+        # timed-out attempt never reaches the retry below.
+        timeout-minutes: 90
+        # Fixed-output fetches inside the graph (SwiftPM binary targets such
+        # as Sparkle come from GitHub Releases) fail on transient 5xx. A
+        # failed derivation is not cached, so a retry only redoes that part.
+        run: |
+          for attempt in 1 2 3; do
+            if nix build '.#clipkitty-generated' -L; then
+              exit 0
+            fi
+            echo "::warning::nix build failed (attempt $attempt of 3); retrying in 60s"
+            sleep 60
+          done
+          exit 1
+
   # macOS release artifacts: App Store archive, hardened archive, and the
   # notarized Sparkle DMG, plus provenance attestation. This is the longest
   # chain and everything in it genuinely is sequential (build → sign →
   # notarize → staple → attest).
   macos-build:
     name: macOS Build
-    needs: [version, prewarm-nix]
+    needs: [version, rust-tests]
     runs-on: macos-26
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -540,7 +510,7 @@ jobs:
   # workspace, so it gives the fastest iOS compile feedback we have.
   ios-smoke:
     name: iOS Smoke Build
-    needs: prewarm-nix
+    needs: rust-tests
     runs-on: xcode-27
 
     steps:
@@ -574,7 +544,7 @@ jobs:
   # signing/config breakage without waiting for the full publish job.
   ios-build:
     name: iOS Build
-    needs: [version, prewarm-nix]
+    needs: [version, rust-tests]
     runs-on: xcode-27
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -640,7 +610,7 @@ jobs:
   # actionable before the push-only screenshot jobs run.
   ios-tests:
     name: iOS Unit Tests
-    needs: prewarm-nix
+    needs: rust-tests
     runs-on: xcode-27
 
     steps:
@@ -695,12 +665,15 @@ jobs:
   # a failure on one device surfaces without waiting for the other.
   ios-screenshots:
     name: iOS Screenshots (${{ matrix.device }})
-    needs: prewarm-nix
+    needs: rust-tests
     if: github.event_name != 'pull_request'
     # The app requires the iOS 27.1+ SDK, and Duo needs its simulator runtime.
     runs-on: xcode-27
     strategy:
       fail-fast: false
+      # Limit simultaneous simulator boots while other Apple jobs acquire
+      # runners. Each device still captures every locale on its own VM.
+      max-parallel: 2
       matrix:
         include:
           - device: iphone
@@ -766,7 +739,7 @@ jobs:
 
   macos-uitests:
     name: macOS UI Tests
-    needs: prewarm-nix
+    needs: rust-tests
     runs-on: macos-26
 
     steps:
@@ -848,7 +821,7 @@ jobs:
 
   macos-tests:
     name: macOS Unit Tests
-    needs: prewarm-nix
+    needs: rust-tests
     runs-on: macos-26
 
     steps:
@@ -886,7 +859,7 @@ jobs:
   # the App Store upload.
   macos-marketing:
     name: macOS Marketing Assets
-    needs: prewarm-nix
+    needs: rust-tests
     runs-on: macos-26
 
     steps:
@@ -971,7 +944,7 @@ jobs:
   # per locale would repeat that setup ten times.
   intro-video-capture:
     name: Intro Videos (${{ matrix.shard }})
-    needs: prewarm-nix
+    needs: rust-tests
     runs-on: macos-26
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     strategy:
@@ -1110,7 +1083,7 @@ jobs:
   # Screenshot/video jobs are allowed to skip only on PRs, where their job
   # conditions intentionally disable them. Every other result must succeed.
   build:
-    needs: [version, prewarm-nix, rust-tests, macos-build, ios-smoke, ios-build, ios-tests, ios-screenshots, macos-tests, macos-uitests, macos-marketing, intro-videos]
+    needs: [version, rust-tests, macos-build, ios-smoke, ios-build, ios-tests, ios-screenshots, macos-tests, macos-uitests, macos-marketing, intro-videos]
     runs-on: ubuntu-latest
     if: always()
 
@@ -1143,7 +1116,7 @@ jobs:
   # Stable publication belongs exclusively to promote-appstore-release.yml.
   release:
     name: Publish Beta Release
-    needs: [version, prewarm-nix, rust-tests, macos-build, macos-attestation, ios-smoke, ios-build, ios-tests, ios-screenshots, macos-tests, macos-uitests, macos-marketing, intro-videos]
+    needs: [version, rust-tests, macos-build, macos-attestation, ios-smoke, ios-build, ios-tests, ios-screenshots, macos-tests, macos-uitests, macos-marketing, intro-videos]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     concurrency:
