@@ -68,7 +68,7 @@ final class ClipboardStore {
 
     private enum State {
         case initializing
-        case rebuildingIndex(Task<Void, Never>)
+        case rebuildingIndex(completion: Task<Void, Never>, repository: ClipboardRepository)
         case ready(session: StoreSession, previewLoader: PreviewLoader)
         case failed(String)
 
@@ -261,6 +261,9 @@ final class ClipboardStore {
 
     /// Slow path: rebuild index on a background thread.
     private func openWithRebuild(dbPath: String) {
+        // A search submitted by the eagerly hosted panel must wait for
+        // this specific open, including the index repair, to complete.
+        let openingStore = DeferredStoreHandle()
         let rebuildTask = Task.detached(priority: .userInitiated) {
             try StoreOpener.open(
                 path: dbPath,
@@ -276,6 +279,7 @@ final class ClipboardStore {
                     session: session,
                     previewLoader: PreviewLoader(repository: session.repository)
                 )
+                openingStore.fulfill(session.store)
                 self.scheduleLaunchMaintenance(session)
                 #if ENABLE_ICLOUD_SYNC
                     self.initializeSyncRuntime(with: session.store)
@@ -284,9 +288,13 @@ final class ClipboardStore {
                 let dbError = ClipboardError.databaseInitFailed(underlying: error)
                 ErrorReporter.reportCritical(dbError)
                 self.state = .failed(dbError.localizedDescription)
+                openingStore.revoke()
             }
         }
-        state = .rebuildingIndex(completionTask)
+        state = .rebuildingIndex(
+            completion: completionTask,
+            repository: ClipboardRepository(deferredStore: openingStore)
+        )
     }
 
     private func resolveDatabasePath() -> String? {
@@ -319,7 +327,7 @@ final class ClipboardStore {
     }
 
     func awaitReady() async {
-        guard case let .rebuildingIndex(task) = state else { return }
+        guard case let .rebuildingIndex(task, _) = state else { return }
         await task.value
     }
 
@@ -348,10 +356,16 @@ final class ClipboardStore {
     }
 
     func startSearch(query: String, filter: ItemQueryFilter, presentation: ListPresentationProfile) -> ClipboardSearchOperation {
-        guard case let .ready(session, _) = state else {
+        let repository: ClipboardRepository
+        switch state {
+        case let .ready(session, _):
+            repository = session.repository
+        case let .rebuildingIndex(_, pending):
+            repository = pending
+        case .initializing, .failed:
             return MissingRepositorySearchOperation()
         }
-        return session.repository.startSearch(query: query, filter: filter, presentation: presentation)
+        return repository.startSearch(query: query, filter: filter, presentation: presentation)
     }
 
     /// Fetch full ClipboardItem by ID

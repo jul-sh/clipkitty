@@ -104,9 +104,27 @@ final class ClipboardStoreSearchIsolationTests: XCTestCase {
             workspace: MockWorkspace()
         )
 
+        // The panel can submit a search before its first appearance while
+        // the store is rebuilding. It must resolve against the opening store.
+        XCTAssertEqual(store.lifecycle, .rebuildingIndex)
+        let early = store.startSearch(query: "", filter: .all, presentation: .compactRow)
+        let cancelled = store.startSearch(query: "", filter: .all, presentation: .compactRow)
+        cancelled.cancel()
         await store.awaitReady()
 
         XCTAssertEqual(store.lifecycle, .ready)
+        switch await early.awaitOutcome() {
+        case let .success(result):
+            XCTAssertEqual(result.totalCount, 1)
+        case .cancelled, .failure:
+            XCTFail("A search submitted during rebuild should complete after open")
+        }
+        switch await cancelled.awaitOutcome() {
+        case .cancelled:
+            break
+        case .success, .failure:
+            XCTFail("A search cancelled during rebuild must stay cancelled")
+        }
         let outcome = await store.startSearch(
             query: "",
             filter: .all,
