@@ -133,7 +133,7 @@ final class ImageLoadActivityTests: XCTestCase {
     }
 
     func testPortraitPhotoRetriesWhenAlignedRasterExceedsBudget() async throws {
-        let size = CGSize(width: 4000, height: 6000)
+        let size = CGSize(width: 137, height: 257)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
@@ -142,11 +142,29 @@ final class ImageLoadActivityTests: XCTestCase {
             context.fill(CGRect(origin: .zero, size: size))
         }
 
-        let result = await DisplayImageDecodeCoordinator.decode(data)
+        let firstPass = await Task.detached {
+            DisplayImageDecoder.decode(data)
+        }.value
+        let initial = try XCTUnwrap(firstPass)
+        // ImageIO's pixel format and row alignment can vary by runtime.
+        // Force the resize using the actual cost of the first raster.
+        let policy = DisplayImageDecodePolicy(
+            maximumSourceByteCount: 1024 * 1024,
+            maximumSourcePixelDimension: 512,
+            maximumSourcePixelCount: 512 * 512,
+            maximumDecodedPixelDimension: 512,
+            maximumDecodedPixelCount: 512 * 512,
+            maximumDecodedByteCount: initial.decodedByteCost - 1,
+            maximumAnimatedFrameCount: 1
+        )
+        let result = await Task.detached {
+            DisplayImageDecoder.decode(data, policy: policy)
+        }.value
         let decoded = try XCTUnwrap(result)
-        XCTAssertGreaterThan(decoded.image.size.height, 3000)
+        XCTAssertGreaterThan(decoded.image.size.height, 200)
+        XCTAssertLessThan(decoded.image.size.height, initial.image.size.height)
         XCTAssertGreaterThan(decoded.image.size.height, decoded.image.size.width)
-        XCTAssertLessThanOrEqual(decoded.decodedByteCost, DisplayImageDecodePolicy.standard.maximumDecodedByteCount)
+        XCTAssertLessThanOrEqual(decoded.decodedByteCost, policy.maximumDecodedByteCount)
     }
 
     func testAnimatedDisplayDecodeKeepsLegacyUIKitSemantics() async throws {
